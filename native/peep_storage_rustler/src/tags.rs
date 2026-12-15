@@ -1,57 +1,72 @@
-//! Tags maps as keys: a tags map's term and hash, and the words a small one
-//! is flattened into, which find it faster than its term does.
+//! Tags maps as keys: a tags map's hash and its term, stored with a
+//! scheduler's rows or copied into a NIF call's environment, and the words a
+//! small one is flattened into, which find it faster than its term does.
 
 use crate::ffi::{map_pairs, term_bits, terms_identical};
+use crate::term_store::TermStore;
 use rustler::sys::ErlNifTerm;
 use rustler::{Binary, Env, Term};
 
-/// A tags map's hash and term. The term is either stored with a scheduler's
-/// rows, and valid while their shard is locked, or copied into a NIF call's
-/// environment.
-#[derive(Clone, Copy)]
-pub struct TagsKey {
+/// A tags map in a term store, and its hash. It has no term to hand out:
+/// what keeps the store lends it, and copies it to read it.
+pub struct StoredTags {
     hash: u64,
     term: ErlNifTerm,
 }
 
-impl TagsKey {
-    pub fn new(hash: u64, term: ErlNifTerm) -> Self {
-        TagsKey { hash, term }
+impl StoredTags {
+    /// Stores `tags`, whose hash is `hash`, in `store`.
+    pub fn new(store: &mut TermStore, hash: u64, tags: Term) -> Self {
+        StoredTags {
+            hash,
+            term: store.store(tags.as_c_arg()),
+        }
     }
 
     pub fn hash(&self) -> u64 {
         self.hash
     }
 
-    pub fn raw(&self) -> ErlNifTerm {
-        self.term
-    }
-
-    /// The key of the same tags map, whose term is now `term`.
-    pub fn moved(&self, term: ErlNifTerm) -> Self {
-        TagsKey {
-            hash: self.hash,
-            term,
-        }
-    }
-
-    /// Wraps rather than copies: sound only for a key `Rows::copy` copied
-    /// into this same `env`.
-    pub fn term<'a>(&self, env: Env<'a>) -> Term<'a> {
-        unsafe { Term::new(env, self.term) }
-    }
-
+    /// Whether `tags` is this tags map.
     pub fn matches(&self, tags: Term) -> bool {
         terms_identical(self.term, tags.as_c_arg())
     }
-}
 
-impl PartialEq for TagsKey {
-    fn eq(&self, other: &Self) -> bool {
-        terms_identical(self.term, other.term)
+    /// Copies the tags map from `store`, which it is in, into `env`.
+    pub fn copy<'a>(&self, store: &TermStore, env: Env<'a>) -> CopiedTags<'a> {
+        CopiedTags {
+            hash: self.hash,
+            term: store.copy_out(env, self.term),
+        }
+    }
+
+    /// Moves the tags map from the store it is in into `store`.
+    pub fn move_to(&mut self, store: &mut TermStore) {
+        self.term = store.store(self.term);
+    }
+
+    /// The size of the tags map in `store`, which it is in.
+    pub fn size(&self, store: &TermStore) -> usize {
+        store.size_of(self.term)
     }
 }
-impl Eq for TagsKey {}
+
+/// A tags map copied into a NIF call's environment, and its hash.
+#[derive(Clone, Copy)]
+pub struct CopiedTags<'a> {
+    hash: u64,
+    term: Term<'a>,
+}
+
+impl<'a> CopiedTags<'a> {
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    pub fn term(&self) -> Term<'a> {
+        self.term
+    }
+}
 
 /// The most pairs of a tags map that has a `Flat` key.
 const FLAT_PAIRS: usize = 4;

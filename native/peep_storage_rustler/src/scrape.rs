@@ -8,15 +8,15 @@ use crate::metrics::{Kind, Metrics};
 use crate::rows::RowRef;
 use crate::series::Sample;
 use crate::shard::Shards;
-use crate::tags::TagsKey;
+use crate::tags::CopiedTags;
 use hashbrown::HashTable;
 use rustler::{Encoder as _, Env, Term};
 use std::time::Instant;
 
 /// A tags map's series merged across schedulers.
-struct MergedRow {
+struct MergedRow<'a> {
     /// The tags map, copied into the scrape's environment.
-    key: TagsKey,
+    tags: CopiedTags<'a>,
     /// Each series, with its metric's id.
     series: Vec<(usize, Merged)>,
 }
@@ -38,7 +38,7 @@ pub fn get_all_metrics<'a>(
     let kinds: Vec<_> = metrics.kinds().collect();
 
     for row in &merged {
-        let tags = row.key.term(env);
+        let tags = row.tags.term();
 
         for (metric, value) in &row.series {
             let (Some(kind), Some((keys, values)), Some(encoder)) = (
@@ -74,7 +74,7 @@ pub fn get_all_metrics<'a>(
 
 /// Every scheduler's rows, merged by tags map. A tags map is copied into
 /// `env` the first time a scheduler has it.
-fn merge(env: Env, shards: &Shards) -> HashTable<MergedRow> {
+fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
     let mut merged: HashTable<MergedRow> = HashTable::new();
 
     for rows in shards.readers() {
@@ -90,17 +90,17 @@ fn merge(env: Env, shards: &Shards) -> HashTable<MergedRow> {
             }
 
             // The same on every scheduler, unlike the hash a row is found by.
-            let hash = row.key().hash();
-            let into = match merged.find_mut(hash, |seen| seen.key == *row.key()) {
+            let hash = row.tags().hash();
+            let into = match merged.find_mut(hash, |seen| row.tags().matches(seen.tags.term())) {
                 Some(seen) => seen,
                 None => merged
                     .insert_unique(
                         hash,
                         MergedRow {
-                            key: rows.copy(env, row.key()),
+                            tags: rows.copy(env, row.tags()),
                             series: Vec::with_capacity(samples.len()),
                         },
-                        |seen| seen.key.hash(),
+                        |seen| seen.tags.hash(),
                     )
                     .into_mut(),
             };

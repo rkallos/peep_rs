@@ -9,7 +9,7 @@
 //! The rows are part of their scheduler's shard, whose lock guards them.
 
 use crate::series::{Sample, Series};
-use crate::tags::{Flat, TagsKey};
+use crate::tags::{CopiedTags, Flat, StoredTags};
 use crate::term_store::TermStore;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use rustler::types::map::MapIterator;
@@ -33,7 +33,7 @@ struct Entry {
 struct Header {
     /// The tags map, in the rows' store, and its hash, which a scrape merges
     /// the schedulers' rows by.
-    key: TagsKey,
+    tags: StoredTags,
     len: u32,
     capacity: u32,
     /// The words of the tags map's `Flat` key, or none if it has no such key.
@@ -106,8 +106,8 @@ impl<'a> RowRef<'a> {
         self.ptr.0.as_ptr() as usize
     }
 
-    pub fn key(self) -> &'a TagsKey {
-        &self.header().key
+    pub fn tags(self) -> &'a StoredTags {
+        &self.header().tags
     }
 
     #[inline]
@@ -166,7 +166,7 @@ unsafe impl Sync for Row {}
 
 impl Row {
     /// A row of no series, with room for one.
-    fn new(key: TagsKey, flat: &[u64]) -> Self {
+    fn new(tags: StoredTags, flat: &[u64]) -> Self {
         let layout = RowPtr::layout(1, flat.len());
 
         // SAFETY: the layout is at least a header's. The block is written
@@ -176,7 +176,7 @@ impl Row {
                 handle_alloc_error(layout)
             };
             block.as_ptr().write(Header {
-                key,
+                tags,
                 len: 0,
                 capacity: 1,
                 flat: flat.len() as u8,
@@ -233,10 +233,9 @@ impl Row {
         }
     }
 
-    /// Replaces the tags map's term, which the rows' store has moved.
-    fn restore(&mut self, key: TagsKey) {
+    fn tags_mut(&mut self) -> &mut StoredTags {
         // SAFETY: `&mut self` means no one else reads the block.
-        unsafe { self.0 .0.as_mut().key = key };
+        unsafe { &mut self.0 .0.as_mut().tags }
     }
 }
 
@@ -305,7 +304,7 @@ impl Rows {
     /// The hash a row is found by.
     fn hash(hasher: &DefaultHashBuilder, row: RowRef) -> u64 {
         match row.flat() {
-            [] => row.key().hash(),
+            [] => row.tags().hash(),
             flat => Self::hash_flat(hasher, flat),
         }
     }
@@ -332,7 +331,7 @@ impl Rows {
         let hash = tags.hash_internal(0);
         let found = self.table.find(hash, |row| {
             let row = row.get();
-            row.flat().is_empty() && row.key().matches(tags)
+            row.flat().is_empty() && row.tags().matches(tags)
         });
 
         match found {
@@ -343,14 +342,16 @@ impl Rows {
 
     /// Adds the row of a tags map that `find` did not find.
     pub fn insert(&mut self, absent: Absent, tags: Term) -> RowPtr {
-        let term = self.store.store(tags.as_c_arg());
         let (row, hash) = match &absent {
             Absent::Flat(flat, hash) => {
                 // A scrape merges the schedulers' tags maps by their hashes.
-                let key = TagsKey::new(tags.hash_internal(0), term);
-                (Row::new(key, flat.used()), *hash)
+                let stored = StoredTags::new(&mut self.store, tags.hash_internal(0), tags);
+                (Row::new(stored, flat.used()), *hash)
             }
-            Absent::Deep(hash) => (Row::new(TagsKey::new(*hash, term), &[]), *hash),
+            Absent::Deep(hash) => {
+                let stored = StoredTags::new(&mut self.store, *hash, tags);
+                (Row::new(stored, &[]), *hash)
+            }
         };
         let ptr = row.0;
 
@@ -386,8 +387,8 @@ impl Rows {
     }
 
     /// Copies a row's tags map into `env`.
-    pub fn copy(&self, env: Env, key: &TagsKey) -> TagsKey {
-        key.moved(self.store.copy_out(env, key.raw()).as_c_arg())
+    pub fn copy<'a>(&self, env: Env<'a>, tags: &StoredTags) -> CopiedTags<'a> {
+        tags.copy(&self.store, env)
     }
 
     /// Dooms the rows whose tags maps match one of `patterns`, and returns
@@ -400,7 +401,7 @@ impl Rows {
         let mut any = false;
 
         for row in self.iter() {
-            let tags = self.store.copy_out(env, row.key().raw());
+            let tags = row.tags().copy(&self.store, env).term();
             let matches = patterns.iter().any(|pattern| {
                 MapIterator::new(*pattern).is_some_and(|mut pairs| {
                     pairs.all(|(name, value)| tags.map_get(name).is_ok_and(|found| found == value))
@@ -425,8 +426,7 @@ impl Rows {
 
         let mut store = TermStore::new();
         for row in self.table.iter_mut() {
-            let key = *row.get().key();
-            row.restore(key.moved(store.store(key.raw())));
+            row.tags_mut().move_to(&mut store);
         }
         self.store = store;
     }
@@ -444,7 +444,7 @@ impl Rows {
             series += entries.len();
             memory += size_of::<Row>() + 1;
             memory += size_of::<Header>() + size_of_val(entries) + size_of_val(row.flat());
-            memory += self.store.size_of(row.key().raw());
+            memory += row.tags().size(&self.store);
             memory += entries
                 .iter()
                 .map(|entry| entry.series.heap_size())
