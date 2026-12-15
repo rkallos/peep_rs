@@ -105,12 +105,4 @@ impl Kind {
             MetricDef::Distribution(buckets) => Kind::Distribution(layouts.intern(buckets)),
         }
     }
-
-    /// A distribution's buckets.
-    pub fn layout(&self) -> Option<&Layout> {
-        match self {
-            Kind::Distribution(layout) => Some(layout),
-            _ => None,
-        }
-    }
 }

@@ -7,7 +7,7 @@ use crate::measurement::Measurement;
 use crate::metrics::{Kind, Metrics};
 use crate::peep::{metrics_map, series_map, BucketMaps, MetricTerms};
 use crate::rows::RowRef;
-use crate::series::Sample;
+use crate::series::Series;
 use crate::shard::Shards;
 use crate::tags::CopiedTags;
 use hashbrown::HashTable;
@@ -35,24 +35,34 @@ pub fn get_all_metrics<'a>(
     // Each metric's tags maps and the values of its series under them.
     let mut series: Vec<(Vec<Term>, Vec<Term>)> =
         (0..metrics.len()).map(|_| Default::default()).collect();
-    let mut encoders: Vec<Option<SeriesEncoder>> = (0..metrics.len()).map(|_| None).collect();
+    // Each distribution's bucket maps, made when its first series is encoded.
+    let mut bucket_maps: Vec<Option<BucketMaps>> = (0..metrics.len()).map(|_| None).collect();
     let kinds: Vec<_> = metrics.kinds().collect();
 
     for row in &merged {
         let tags = row.tags.term();
 
-        for (metric, value) in &row.series {
-            let (Some(kind), Some((keys, values)), Some(encoder)) = (
+        for (metric, merged) in &row.series {
+            let (Some(kind), Some((keys, values)), Some(bucket_maps)) = (
                 kinds.get(*metric),
                 series.get_mut(*metric),
-                encoders.get_mut(*metric),
+                bucket_maps.get_mut(*metric),
             ) else {
                 continue;
             };
-            let encoder = encoder.get_or_insert_with(|| SeriesEncoder::new(env, kind));
+            let value = match (merged, kind) {
+                (Merged::Total(total), _) => total.encode(env),
+                (Merged::LastValue((_, value)), _) => value.encode(env),
+                (Merged::Distribution(totals), Kind::Distribution(layout)) => bucket_maps
+                    .get_or_insert_with(|| BucketMaps::new(env, layout.upper_bounds()))
+                    .encode(env, totals.counts(), totals.sum())?,
+                (Merged::Distribution(_), _) => {
+                    return Err(StorageError::MapBuildFailed("distribution without buckets"))
+                }
+            };
 
             keys.push(tags);
-            values.push(encoder.encode(env, value)?);
+            values.push(value);
         }
     }
 
@@ -81,8 +91,8 @@ fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
         in_order.sort_unstable_by_key(|row| row.address());
 
         for row in in_order.iter().copied() {
-            let samples = row.samples();
-            if samples.len() == 0 {
+            let series = row.series();
+            if series.len() == 0 {
                 continue;
             }
 
@@ -95,17 +105,17 @@ fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
                         hash,
                         MergedRow {
                             tags: rows.copy(env, row.tags()),
-                            series: Vec::with_capacity(samples.len()),
+                            series: Vec::with_capacity(series.len()),
                         },
                         |seen| seen.tags.hash(),
                     )
                     .into_mut(),
             };
 
-            for (metric, sample) in samples {
+            for (metric, series) in series {
                 match into.series.iter_mut().find(|(seen, _)| *seen == metric) {
-                    Some((_, value)) => value.add(sample),
-                    None => into.series.push((metric, Merged::new(sample))),
+                    Some((_, merged)) => merged.add(series),
+                    None => into.series.push((metric, Merged::first(series))),
                 }
             }
         }
@@ -114,63 +124,39 @@ fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
     merged
 }
 
-/// A series' value merged across schedulers.
+/// A series merged with the same series on the other schedulers. Counts and
+/// sums add, and the newer last value wins.
 enum Merged {
-    Count(i64),
+    Total(i64),
     LastValue((Instant, Measurement)),
     Distribution(Totals),
 }
 
 impl Merged {
-    fn new(sample: Sample) -> Self {
-        match sample {
-            Sample::Count(count) => Merged::Count(count),
-            Sample::LastValue(last) => Merged::LastValue(last),
-            Sample::Distribution(cell) => Merged::Distribution(Totals::new(cell)),
+    /// The merged value of a series, from the first scheduler it is on.
+    fn first(series: &Series) -> Self {
+        match series {
+            Series::Total(total) => Merged::Total(total.get()),
+            Series::LastValue(last) => Merged::LastValue(*last.lock()),
+            Series::Distribution(cell) => Merged::Distribution(Totals::new(cell)),
         }
     }
 
-    /// Counts and sums add, and the newer last value wins. A metric's samples
-    /// are all of one kind, so mismatched kinds don't occur.
-    fn add(&mut self, sample: Sample) {
-        match (self, sample) {
-            (Merged::Count(total), Sample::Count(count)) => *total = total.wrapping_add(count),
-            (Merged::LastValue(newest), Sample::LastValue(last)) => {
+    /// A metric's series all hold its type of value, so mismatched types
+    /// don't occur.
+    fn add(&mut self, series: &Series) {
+        match (self, series) {
+            (Merged::Total(merged), Series::Total(total)) => {
+                *merged = merged.wrapping_add(total.get());
+            }
+            (Merged::LastValue(newest), Series::LastValue(last)) => {
+                let last = *last.lock();
                 if last.0 > newest.0 {
                     *newest = last;
                 }
             }
-            (Merged::Distribution(totals), Sample::Distribution(cell)) => totals.add(cell),
+            (Merged::Distribution(totals), Series::Distribution(cell)) => totals.add(cell),
             _ => {}
-        }
-    }
-}
-
-struct SeriesEncoder<'a> {
-    buckets: Option<BucketMaps<'a>>,
-}
-
-impl<'a> SeriesEncoder<'a> {
-    /// Encodes a metric's merged series. A distribution's encoder makes its
-    /// bucket keys in `env` up front, to share them across series.
-    fn new(env: Env<'a>, kind: &Kind) -> Self {
-        SeriesEncoder {
-            buckets: kind
-                .layout()
-                .map(|layout| BucketMaps::new(env, layout.upper_bounds())),
-        }
-    }
-
-    fn encode(&mut self, env: Env<'a>, merged: &Merged) -> Result<Term<'a>, StorageError> {
-        match (merged, &mut self.buckets) {
-            (Merged::Count(total), _) => Ok(total.encode(env)),
-            (Merged::LastValue((_, value)), _) => Ok(value.encode(env)),
-            (Merged::Distribution(totals), Some(buckets)) => {
-                buckets.encode(env, totals.counts(), totals.sum())
-            }
-            (Merged::Distribution(_), None) => {
-                Err(StorageError::MapBuildFailed("distribution without buckets"))
-            }
         }
     }
 }

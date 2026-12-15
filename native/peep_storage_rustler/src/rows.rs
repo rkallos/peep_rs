@@ -9,7 +9,7 @@
 //! The rows are part of their scheduler's shard, whose lock guards them.
 
 use crate::flat::Flat;
-use crate::series::{Sample, Series};
+use crate::series::Series;
 use crate::tags::{CopiedTags, StoredTags};
 use crate::term_store::TermStore;
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -150,10 +150,10 @@ impl<'a> RowRef<'a> {
     }
 
     /// Each of the row's series, with its metric's id.
-    pub fn samples(self) -> impl ExactSizeIterator<Item = (usize, Sample<'a>)> {
+    pub fn series(self) -> impl ExactSizeIterator<Item = (usize, &'a Series)> {
         self.entries()
             .iter()
-            .map(|entry| (entry.metric, entry.series.sample()))
+            .map(|entry| (entry.metric, &entry.series))
     }
 }
 

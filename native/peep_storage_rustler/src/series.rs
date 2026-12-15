@@ -21,14 +21,6 @@ pub enum Series {
 }
 
 impl Series {
-    pub fn sample(&self) -> Sample<'_> {
-        match self {
-            Series::Total(total) => Sample::Count(total.get()),
-            Series::LastValue(last) => Sample::LastValue(*last.lock()),
-            Series::Distribution(cell) => Sample::Distribution(cell),
-        }
-    }
-
     /// The memory the series owns outside itself.
     pub fn heap_size(&self) -> usize {
         match self {
@@ -86,11 +78,4 @@ impl Stored for distribution::Cell {
     fn into_series(self) -> Series {
         Series::Distribution(self)
     }
-}
-
-/// A series' value on one scheduler, as a scrape reads it.
-pub enum Sample<'a> {
-    Count(i64),
-    LastValue((Instant, Measurement)),
-    Distribution(&'a distribution::Cell),
 }
