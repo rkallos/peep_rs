@@ -1,14 +1,14 @@
-//! The registered metrics, and their series' values as a scrape merges them.
+//! The registered metrics: decoding them, and recording their samples.
 
 use crate::atoms;
-use crate::distribution::{self, Layout, Layouts, Totals};
+use crate::distribution::{self, Layout, Layouts};
 use crate::error::StorageError;
 use crate::measurement::Measurement;
-use crate::series::{LastValue, Sample};
+use crate::series::LastValue;
 use crate::shard::Batch;
 use crate::tally::Total;
 use rustler::types::tuple::get_tuple;
-use rustler::{Atom, Encoder as _, Env, Term};
+use rustler::{Atom, Term};
 use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
@@ -123,63 +123,11 @@ impl Kind {
         }
     }
 
-    /// Encodes this metric's merged series. A distribution's encoder makes
-    /// its bucket keys in `env` up front, to share them across series.
-    pub fn encoder<'a>(&self, env: Env<'a>) -> SeriesEncoder<'a> {
-        SeriesEncoder {
-            buckets: match self {
-                Kind::Distribution(layout) => Some(distribution::Encoder::new(env, layout)),
-                _ => None,
-            },
-        }
-    }
-}
-
-/// A series' value merged across schedulers.
-pub enum Merged {
-    Count(i64),
-    LastValue((Instant, Measurement)),
-    Distribution(Totals),
-}
-
-impl Merged {
-    pub fn new(sample: Sample) -> Self {
-        match sample {
-            Sample::Count(count) => Merged::Count(count),
-            Sample::LastValue(last) => Merged::LastValue(last),
-            Sample::Distribution(cell) => Merged::Distribution(Totals::new(cell)),
-        }
-    }
-
-    /// Counts and sums add, and the newer last value wins. A metric's samples
-    /// are all of one kind, so mismatched kinds don't occur.
-    pub fn add(&mut self, sample: Sample) {
-        match (self, sample) {
-            (Merged::Count(total), Sample::Count(count)) => *total = total.wrapping_add(count),
-            (Merged::LastValue(newest), Sample::LastValue(last)) => {
-                if last.0 > newest.0 {
-                    *newest = last;
-                }
-            }
-            (Merged::Distribution(totals), Sample::Distribution(cell)) => totals.add(cell),
-            _ => {}
-        }
-    }
-}
-
-pub struct SeriesEncoder<'a> {
-    buckets: Option<distribution::Encoder<'a>>,
-}
-
-impl<'a> SeriesEncoder<'a> {
-    pub fn encode(&mut self, env: Env<'a>, merged: &Merged) -> Result<Term<'a>, StorageError> {
-        match (merged, &mut self.buckets) {
-            (Merged::Count(total), _) => Ok(total.encode(env)),
-            (Merged::LastValue((_, value)), _) => Ok(value.encode(env)),
-            (Merged::Distribution(totals), Some(buckets)) => buckets.encode(env, totals),
-            (Merged::Distribution(_), None) => {
-                Err(StorageError::MapBuildFailed("distribution without buckets"))
-            }
+    /// A distribution's buckets.
+    pub fn layout(&self) -> Option<&Layout> {
+        match self {
+            Kind::Distribution(layout) => Some(layout),
+            _ => None,
         }
     }
 }
