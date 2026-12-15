@@ -1,13 +1,12 @@
-//! The registered metrics, and their series' values as a scrape reads and
-//! merges them.
+//! The registered metrics, and their series' values as a scrape merges them.
 
 use crate::atoms;
 use crate::distribution::{self, Layout, Layouts, Totals};
 use crate::error::StorageError;
 use crate::measurement::Measurement;
+use crate::series::{LastValue, Sample};
 use crate::shard::Batch;
 use crate::tally::Total;
-use parking_lot::Mutex;
 use rustler::types::tuple::get_tuple;
 use rustler::{Atom, Encoder as _, Env, Term};
 use std::mem::size_of;
@@ -27,11 +26,6 @@ pub enum Kind {
     LastValue,
     Distribution(Arc<Layout>),
 }
-
-/// A `last_value` timestamp and measurement. The OS clock rather than
-/// `enif_monotonic_time`, which adds ERTS's time correction: ordering samples
-/// needs only a clock that is monotonic across threads.
-pub type LastValue = Mutex<(Instant, Measurement)>;
 
 impl Metrics {
     /// Decodes Peep's tuple of metric structs, in metric id order.
@@ -139,13 +133,6 @@ impl Kind {
             },
         }
     }
-}
-
-/// A series' value on one scheduler, as a scrape reads it.
-pub enum Sample<'a> {
-    Count(i64),
-    LastValue((Instant, Measurement)),
-    Distribution(&'a distribution::Cell),
 }
 
 /// A series' value merged across schedulers.

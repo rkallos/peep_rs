@@ -16,7 +16,8 @@ use crate::error::StorageError;
 use crate::ffi::TupleElements;
 use crate::owned::{Owned, Owner, Reader};
 use crate::per_scheduler::PerScheduler;
-use crate::rows::{RowPtr, Rows, Series, Stored};
+use crate::rows::{RowPtr, Rows};
+use crate::series::{Series, Stored};
 use parking_lot::Mutex;
 use rustler::Term;
 

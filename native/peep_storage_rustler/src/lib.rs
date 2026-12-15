@@ -6,6 +6,7 @@
 //! - `shard`: the data split by scheduler, and the locking that keeps
 //!   inserts, prunes and scrapes consistent.
 //! - `rows`: a scheduler's series, by tags map.
+//! - `series`: a series' value.
 //! - `tags`: a tags map as a key.
 //! - `metrics`: the registered metrics.
 //! - `distribution`: distribution buckets, from registration to scrape.
@@ -35,6 +36,7 @@ mod per_scheduler;
 mod resource;
 mod rows;
 mod scrape;
+mod series;
 mod shard;
 mod tags;
 mod tally;
