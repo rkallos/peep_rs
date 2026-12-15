@@ -40,8 +40,8 @@ pub fn get_all_metrics<'a>(
             let value = match (merged, kind) {
                 (Merged::Total(total), _) => total.encode(env),
                 (Merged::LastValue((_, value)), _) => value.encode(env),
-                (Merged::Distribution(totals), Kind::Distribution(layout)) => bucket_maps
-                    .get_or_insert_with(|| BucketMaps::new(env, layout.upper_bounds()))
+                (Merged::Distribution(totals), Kind::Distribution(buckets)) => bucket_maps
+                    .get_or_insert_with(|| BucketMaps::new(env, metrics.upper_bounds(*buckets)))
                     .encode(env, totals.counts(), totals.sum())?,
                 (Merged::Distribution(_), _) => {
                     return Err(StorageError::MapBuildFailed("distribution without buckets"))

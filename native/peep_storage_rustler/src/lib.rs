@@ -79,7 +79,7 @@ fn new<'a>(env: Env<'a>, _opts: Term<'a>) -> Term<'a> {
 // Decodes every metric and allocates each scheduler's shard.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rustler::Error> {
-    let metrics = Metrics::new(peep::metric_defs(ids_to_metrics)?);
+    let metrics = Metrics::new(peep::metric_defs(ids_to_metrics)?)?;
     let shards = Shards::new(metrics.len());
 
     storage.register(metrics, shards)?;

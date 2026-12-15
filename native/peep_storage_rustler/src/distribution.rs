@@ -1,89 +1,110 @@
 //! Distribution buckets: the boundaries and upper bounds Peep registers, and
 //! the counts recorded into them.
 
+use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::tally::{Count, Total};
 use std::mem::size_of;
-use std::sync::Arc;
+use std::ops::Range;
 
-/// A distribution's finite buckets, each the exclusive boundary its values
-/// fall below and the upper bound a scrape keys it by. Peep sorts them by
-/// boundary, with no repeated boundary or upper bound.
-pub struct Layout {
+/// Every registered distribution's finite buckets, back to back: each bucket's
+/// exclusive boundary its values fall below, and the upper bound a scrape keys
+/// it by. Peep sorts a distribution's buckets by boundary, with no repeated
+/// boundary or upper bound.
+pub struct Bounds {
     boundaries: Box<[f64]>,
     upper_bounds: Box<[f64]>,
 }
 
-impl Layout {
-    /// The bucket a value belongs to; `boundaries.len()` is the overflow
-    /// bucket.
-    fn bucket(&self, value: f64) -> usize {
-        self.boundaries
-            .partition_point(|&boundary| boundary <= value)
-    }
+/// One distribution's buckets among the `Bounds`.
+#[derive(Clone, Copy)]
+pub struct Buckets {
+    start: u32,
+    len: u32,
+}
 
-    pub fn upper_bounds(&self) -> &[f64] {
-        &self.upper_bounds
+impl Buckets {
+    fn range(self) -> Range<usize> {
+        self.start as usize..self.start as usize + self.len as usize
     }
 }
 
-impl HeapSize for Layout {
+impl Bounds {
+    /// The bucket a value belongs to among `buckets`; the last, at their
+    /// number of boundaries, is the overflow bucket.
+    #[inline]
+    fn bucket(&self, buckets: Buckets, value: f64) -> usize {
+        // SAFETY: only `BoundsBuilder::add` makes a `Buckets`, each within the
+        // boundaries it builds, and `Metrics` keeps both together.
+        let boundaries = unsafe { self.boundaries.get_unchecked(buckets.range()) };
+        boundaries.partition_point(|&boundary| boundary <= value)
+    }
+
+    pub fn upper_bounds(&self, buckets: Buckets) -> &[f64] {
+        &self.upper_bounds[buckets.range()]
+    }
+}
+
+impl HeapSize for Bounds {
     fn heap_size(&self) -> usize {
         (self.boundaries.len() + self.upper_bounds.len()) * size_of::<f64>()
     }
 }
 
-/// The layouts registered so far. Distributions usually share a layout, so
-/// each distinct one is built once and shared.
+/// The `Bounds` of the distributions being registered. Distributions usually
+/// share their buckets, so each distinct set is stored once.
 #[derive(Default)]
-pub struct Layouts {
-    layouts: Vec<Arc<Layout>>,
+pub struct BoundsBuilder {
+    boundaries: Vec<f64>,
+    upper_bounds: Vec<f64>,
+    distinct: Vec<Buckets>,
 }
 
-impl Layouts {
-    /// The layout for `buckets`, each a boundary and an upper bound.
-    pub fn intern(&mut self, buckets: Vec<(f64, f64)>) -> Arc<Layout> {
+impl BoundsBuilder {
+    /// Adds a distribution's `buckets`, each a boundary and an upper bound.
+    pub fn add(&mut self, buckets: Vec<(f64, f64)>) -> Result<Buckets, StorageError> {
         let (boundaries, upper_bounds): (Vec<f64>, Vec<f64>) = buckets.into_iter().unzip();
 
-        let matches = |layout: &&Arc<Layout>| {
-            *layout.boundaries == *boundaries && *layout.upper_bounds == *upper_bounds
+        let matches = |seen: &&Buckets| {
+            self.boundaries[seen.range()] == *boundaries
+                && self.upper_bounds[seen.range()] == *upper_bounds
         };
 
-        if let Some(layout) = self.layouts.iter().find(matches) {
-            return Arc::clone(layout);
+        if let Some(seen) = self.distinct.iter().find(matches) {
+            return Ok(*seen);
         }
 
-        let layout = Arc::new(Layout {
-            boundaries: boundaries.into(),
-            upper_bounds: upper_bounds.into(),
-        });
-        self.layouts.push(Arc::clone(&layout));
-        layout
+        let too_many = || StorageError::BadArgument("too many distribution buckets");
+        let buckets = Buckets {
+            start: u32::try_from(self.boundaries.len()).map_err(|_| too_many())?,
+            len: u32::try_from(boundaries.len()).map_err(|_| too_many())?,
+        };
+
+        self.boundaries.extend(boundaries);
+        self.upper_bounds.extend(upper_bounds);
+        self.distinct.push(buckets);
+        Ok(buckets)
+    }
+
+    pub fn build(self) -> Bounds {
+        Bounds {
+            boundaries: self.boundaries.into(),
+            upper_bounds: self.upper_bounds.into(),
+        }
     }
 }
 
-impl HeapSize for Layouts {
-    fn heap_size(&self) -> usize {
-        self.layouts
-            .iter()
-            .map(|layout| size_of::<Layout>() + layout.heap_size())
-            .sum()
-    }
-}
-
-/// One aggregate's counts: one per bucket, the overflow bucket last, and the sum
-/// of the values recorded.
+/// One aggregate's counts: one per bucket, the overflow bucket last, and the
+/// sum of the values recorded.
 pub struct Cell {
     buckets: Box<[Count]>,
     sum: Total,
 }
 
 impl Cell {
-    pub fn new(layout: &Layout) -> Self {
+    pub fn new(buckets: Buckets) -> Self {
         Cell {
-            buckets: (0..=layout.boundaries.len())
-                .map(|_| Count::new(0))
-                .collect(),
+            buckets: (0..=buckets.len).map(|_| Count::new(0)).collect(),
             sum: Total::new(0),
         }
     }
@@ -91,8 +112,8 @@ impl Cell {
     /// Records a value, given as the float it is bucketed by and the integer
     /// it adds to the sum.
     #[inline]
-    pub fn record(&self, layout: &Layout, (value, rounded): (f64, i64)) {
-        self.buckets[layout.bucket(value)].add(1);
+    pub fn record(&self, bounds: &Bounds, buckets: Buckets, (value, rounded): (f64, i64)) {
+        self.buckets[bounds.bucket(buckets, value)].add(1);
         self.sum.add(rounded);
     }
 }
@@ -110,13 +131,6 @@ pub struct Totals {
 }
 
 impl Totals {
-    pub fn new(cell: &Cell) -> Self {
-        Totals {
-            buckets: cell.buckets.iter().map(Count::get).collect(),
-            sum: cell.sum.get(),
-        }
-    }
-
     /// One per bucket, the overflow bucket last.
     pub fn counts(&self) -> &[u64] {
         &self.buckets
@@ -124,6 +138,13 @@ impl Totals {
 
     pub fn sum(&self) -> i64 {
         self.sum
+    }
+
+    pub fn new(cell: &Cell) -> Self {
+        Totals {
+            buckets: cell.buckets.iter().map(Count::get).collect(),
+            sum: cell.sum.get(),
+        }
     }
 
     pub fn add(&mut self, cell: &Cell) {

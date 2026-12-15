@@ -1,7 +1,7 @@
 //! The registered metrics, and recording their samples.
 
 use crate::aggregate::LastValue;
-use crate::distribution::{self, Layout, Layouts};
+use crate::distribution::{self, Bounds, BoundsBuilder, Buckets};
 use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
@@ -10,13 +10,12 @@ use crate::shard::Batch;
 use crate::tally::Total;
 use rustler::Term;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::time::Instant;
 
 /// The registered metrics, indexed by Peep's metric id.
 pub struct Metrics {
     kinds: Box<[Kind]>,
-    layouts: Layouts,
+    bounds: Bounds,
 }
 
 /// What a metric stores.
@@ -24,20 +23,23 @@ pub enum Kind {
     Counter,
     Sum,
     LastValue,
-    Distribution(Arc<Layout>),
+    Distribution(Buckets),
 }
 
 impl Metrics {
     /// The metrics Peep registered, in metric id order.
-    pub fn new(defs: Vec<MetricDef>) -> Self {
-        let mut layouts = Layouts::default();
+    pub fn new(defs: Vec<MetricDef>) -> Result<Self, StorageError> {
+        let mut bounds = BoundsBuilder::default();
 
         let kinds = defs
             .into_iter()
-            .map(|def| Kind::new(def, &mut layouts))
-            .collect();
+            .map(|def| Kind::new(def, &mut bounds))
+            .collect::<Result<_, _>>()?;
 
-        Metrics { kinds, layouts }
+        Ok(Metrics {
+            kinds,
+            bounds: bounds.build(),
+        })
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &Kind> {
@@ -46,6 +48,11 @@ impl Metrics {
 
     pub fn len(&self) -> usize {
         self.kinds.len()
+    }
+
+    /// The upper bounds of a distribution's buckets.
+    pub fn upper_bounds(&self, buckets: Buckets) -> &[f64] {
+        self.bounds.upper_bounds(buckets)
     }
 
     /// Stores one sample of metric `id` under the batch's tags map at
@@ -76,15 +83,17 @@ impl Metrics {
 
                 batch.upsert(id, tag_idx, sample, LastValue::new, apply)
             }
-            Some(Kind::Distribution(layout)) => {
+            Some(Kind::Distribution(buckets)) => {
                 let measurement = Measurement::decode(value)?;
                 let sample = (measurement.as_f64(), measurement.rounded()?);
                 let make = |sample| {
-                    let cell = distribution::Cell::new(layout);
-                    cell.record(layout, sample);
+                    let cell = distribution::Cell::new(*buckets);
+                    cell.record(&self.bounds, *buckets, sample);
                     cell
                 };
-                let apply = |cell: &distribution::Cell, sample| cell.record(layout, sample);
+                let apply = |cell: &distribution::Cell, sample| {
+                    cell.record(&self.bounds, *buckets, sample);
+                };
 
                 batch.upsert(id, tag_idx, sample, make, apply)
             }
@@ -95,17 +104,17 @@ impl Metrics {
 
 impl HeapSize for Metrics {
     fn heap_size(&self) -> usize {
-        self.kinds.len() * size_of::<Kind>() + self.layouts.heap_size()
+        self.kinds.len() * size_of::<Kind>() + self.bounds.heap_size()
     }
 }
 
 impl Kind {
-    fn new(def: MetricDef, layouts: &mut Layouts) -> Self {
-        match def {
+    fn new(def: MetricDef, bounds: &mut BoundsBuilder) -> Result<Self, StorageError> {
+        Ok(match def {
             MetricDef::Counter => Kind::Counter,
             MetricDef::Sum => Kind::Sum,
             MetricDef::LastValue => Kind::LastValue,
-            MetricDef::Distribution(buckets) => Kind::Distribution(layouts.intern(buckets)),
-        }
+            MetricDef::Distribution(buckets) => Kind::Distribution(bounds.add(buckets)?),
+        })
     }
 }
