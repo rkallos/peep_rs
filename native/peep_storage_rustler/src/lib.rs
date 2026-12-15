@@ -12,7 +12,7 @@
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
 //! - `resource`: the term a storage is handed to Elixir as.
 //! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
-//!   `error`: the pieces those share.
+//!   `error`, `atoms`: the pieces those share.
 
 // Never panic; handle our own errors, so we avoid poisoning write locks. Errors
 // should raise exceptions and detach :telemetry handlers.
@@ -24,6 +24,7 @@
     clippy::unimplemented
 )]
 
+mod atoms;
 mod distribution;
 mod error;
 mod ffi;
@@ -50,27 +51,6 @@ use std::ffi::{c_int, c_uint};
 use std::mem::size_of;
 use std::panic::catch_unwind;
 use std::sync::OnceLock;
-
-mod atoms {
-    rustler::atoms! {
-        metric_counter = "Elixir.Telemetry.Metrics.Counter",
-        metric_sum = "Elixir.Telemetry.Metrics.Sum",
-        metric_last_value = "Elixir.Telemetry.Metrics.LastValue",
-        metric_distribution = "Elixir.Telemetry.Metrics.Distribution",
-        peep_buckets,
-        infinity,
-        sum,
-        peep_storage_error,
-        bad_tags_map,
-        bad_argument,
-        already_registered,
-        not_registered,
-        unknown_metric_id,
-        bad_tag_index,
-        bad_measurement,
-        map_build_failed,
-    }
-}
 
 pub struct Storage {
     registered: OnceLock<Registered>,
