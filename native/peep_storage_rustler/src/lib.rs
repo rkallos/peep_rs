@@ -13,6 +13,7 @@
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
 //! - `storage`: a storage's registered metrics and shards.
+//! - `peep`: what Peep passes the NIFs, and the terms it gets back.
 //! - `resource`: the term a storage is handed to Elixir as.
 //! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
 //!   `error`, `atoms`: the pieces those share.
@@ -35,6 +36,7 @@ mod flat;
 mod measurement;
 mod metrics;
 mod owned;
+mod peep;
 mod per_scheduler;
 mod resource;
 mod rows;
@@ -47,11 +49,10 @@ mod tally;
 mod term_store;
 
 use error::StorageError;
-use ffi::{list_cell, TupleElements};
 use metrics::Metrics;
+use peep::{MetricTerms, StorageSize, TagResults};
 use rustler::sys::{enif_make_badarg, enif_raise_exception, ErlNifEnv, ErlNifTerm};
-use rustler::types::tuple::get_tuple;
-use rustler::{Atom, Decoder, Encoder, Env, NifMap, NifResult, Term};
+use rustler::{Atom, Decoder, Encoder, Env, NifResult, Term};
 use shard::Shards;
 use std::ffi::{c_int, c_uint};
 use std::mem::size_of;
@@ -76,7 +77,7 @@ fn new<'a>(env: Env<'a>, _opts: Term<'a>) -> Term<'a> {
 // Decodes every metric and allocates each scheduler's shard.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rustler::Error> {
-    let metrics = Metrics::decode(ids_to_metrics)?;
+    let metrics = Metrics::new(peep::metric_defs(ids_to_metrics)?);
     let shards = Shards::new(metrics.len());
 
     storage.register(metrics, shards)?;
@@ -84,35 +85,13 @@ fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rus
     Ok(rustler::types::atom::ok())
 }
 
-fn insert_metrics(
-    storage: &Storage,
-    tag_results: Term,
-    mut batch: Term,
-) -> Result<(), StorageError> {
-    const BAD_ITEM: StorageError =
-        StorageError::BadArgument("batch items must be {id, metric, value, tag_idx} tuples");
-
+fn insert_metrics(storage: &Storage, tag_results: Term, batch: Term) -> Result<(), StorageError> {
     let Registered { metrics, shards } = storage.registered()?;
-    let mut samples = shards.batch(tag_results)?;
+    let mut samples = shards.batch(TagResults::decode(tag_results)?);
 
-    while let Some((item, rest)) = list_cell(batch) {
-        // `metric` is unused here; it stays in the item shape because the ETS
-        // backends dispatch on it.
-        let [id, _metric, value, tag_idx] = TupleElements::new(item)
-            .and_then(|item| item.all())
-            .ok_or(BAD_ITEM)?;
-        let id = id.decode().map_err(|_| BAD_ITEM)?;
-        let tag_idx = tag_idx.decode().map_err(|_| BAD_ITEM)?;
-
-        metrics.record(&mut samples, id, value, tag_idx)?;
-        batch = rest;
-    }
-
-    if batch.is_empty_list() {
-        Ok(())
-    } else {
-        Err(StorageError::BadArgument("batch must be a list"))
-    }
+    peep::for_each_item(batch, |item| {
+        metrics.record(&mut samples, item.id, item.value, item.tag_idx)
+    })
 }
 
 /// `insert_metrics/3`, which an event runs once, so what a call costs before
@@ -154,12 +133,6 @@ rustler::codegen_runtime::inventory::submit! {
     }
 }
 
-#[derive(NifMap)]
-struct StorageSize {
-    size: usize,
-    memory: usize,
-}
-
 #[rustler::nif(schedule = "DirtyCpu")]
 fn storage_size(storage: &Storage) -> StorageSize {
     let Ok(Registered { metrics, shards }) = storage.registered() else {
@@ -185,8 +158,7 @@ fn nif_get_all_metrics<'a>(
         return Ok(Term::map_new(env));
     };
 
-    let metric_terms = get_tuple(ids_to_metrics)
-        .map_err(|_| StorageError::BadArgument("ids_to_metrics must be a tuple"))?;
+    let metric_terms = MetricTerms::decode(ids_to_metrics)?;
 
     Ok(scrape::get_all_metrics(
         env,
@@ -202,15 +174,7 @@ fn prune_tags(storage: &Storage, patterns: Term) -> Result<Atom, rustler::Error>
         return Ok(rustler::types::atom::ok());
     };
 
-    let patterns: Vec<Term> = patterns
-        .decode()
-        .map_err(|_| StorageError::BadArgument("patterns must be a list"))?;
-
-    if patterns.iter().any(|pattern| !pattern.is_map()) {
-        return Err(StorageError::BadTagsMap.into());
-    }
-
-    shards.prune(&patterns);
+    shards.prune(&peep::patterns(patterns)?);
 
     Ok(rustler::types::atom::ok())
 }

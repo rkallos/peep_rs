@@ -1,14 +1,13 @@
-//! The registered metrics: decoding them, and recording their samples.
+//! The registered metrics, and recording their samples.
 
-use crate::atoms;
 use crate::distribution::{self, Layout, Layouts};
 use crate::error::StorageError;
 use crate::measurement::Measurement;
+use crate::peep::MetricDef;
 use crate::series::LastValue;
 use crate::shard::Batch;
 use crate::tally::Total;
-use rustler::types::tuple::get_tuple;
-use rustler::{Atom, Term};
+use rustler::Term;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,17 +27,16 @@ pub enum Kind {
 }
 
 impl Metrics {
-    /// Decodes Peep's tuple of metric structs, in metric id order.
-    pub fn decode(ids_to_metrics: Term) -> Result<Self, StorageError> {
+    /// The metrics Peep registered, in metric id order.
+    pub fn new(defs: Vec<MetricDef>) -> Self {
         let mut layouts = Layouts::default();
 
-        let kinds = get_tuple(ids_to_metrics)
-            .map_err(|_| StorageError::BadArgument("ids_to_metrics must be a tuple"))?
+        let kinds = defs
             .into_iter()
-            .map(|metric| Kind::decode(metric, &mut layouts))
-            .collect::<Result<_, _>>()?;
+            .map(|def| Kind::new(def, &mut layouts))
+            .collect();
 
-        Ok(Metrics { kinds, layouts })
+        Metrics { kinds, layouts }
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &Kind> {
@@ -99,27 +97,12 @@ impl Metrics {
 }
 
 impl Kind {
-    fn decode(metric: Term, layouts: &mut Layouts) -> Result<Self, StorageError> {
-        let struct_name: Atom = metric
-            .map_get(rustler::types::atom::__struct__())
-            .map_err(|_| StorageError::BadArgument("metric must be a struct"))?
-            .decode()
-            .map_err(|_| StorageError::BadArgument("__struct__ must be an atom"))?;
-
-        if struct_name == atoms::metric_counter() {
-            Ok(Kind::Counter)
-        } else if struct_name == atoms::metric_sum() {
-            Ok(Kind::Sum)
-        } else if struct_name == atoms::metric_last_value() {
-            Ok(Kind::LastValue)
-        } else if struct_name == atoms::metric_distribution() {
-            let buckets = metric.map_get(atoms::peep_buckets()).map_err(|_| {
-                StorageError::BadArgument("Distribution metric must carry :peep_buckets")
-            })?;
-
-            Ok(Kind::Distribution(layouts.intern(buckets)?))
-        } else {
-            Err(StorageError::BadArgument("unrecognized metric struct"))
+    fn new(def: MetricDef, layouts: &mut Layouts) -> Self {
+        match def {
+            MetricDef::Counter => Kind::Counter,
+            MetricDef::Sum => Kind::Sum,
+            MetricDef::LastValue => Kind::LastValue,
+            MetricDef::Distribution(buckets) => Kind::Distribution(layouts.intern(buckets)),
         }
     }
 

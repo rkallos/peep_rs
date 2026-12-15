@@ -13,8 +13,8 @@
 //!   where they are.
 
 use crate::error::StorageError;
-use crate::ffi::TupleElements;
 use crate::owned::{Owned, Owner, Reader};
+use crate::peep::TagResults;
 use crate::per_scheduler::PerScheduler;
 use crate::rows::{RowPtr, Rows};
 use crate::series::{Series, Stored};
@@ -37,17 +37,13 @@ impl Shards {
     }
 
     /// Starts storing one event's samples on the calling scheduler.
-    /// `tag_results` is the event's tuple of tags maps.
     #[inline]
-    pub fn batch<'s, 'a>(&'s self, tag_results: Term<'a>) -> Result<Batch<'s, 'a>, StorageError> {
-        let tags = TupleElements::new(tag_results)
-            .ok_or(StorageError::BadArgument("tag_results must be a tuple"))?;
-
-        Ok(Batch {
+    pub fn batch<'s, 'a>(&'s self, tags: TagResults<'a>) -> Batch<'s, 'a> {
+        Batch {
             rows: self.shards.current().own(),
             tags,
             resolved: [None; 8],
-        })
+        }
     }
 
     /// Each scheduler's rows, locked for reading as the iterator reaches them.
@@ -91,7 +87,7 @@ impl Shards {
 /// shard until dropped.
 pub struct Batch<'s, 'a> {
     rows: Owner<'s, Rows>,
-    tags: TupleElements<'a>,
+    tags: TagResults<'a>,
     /// An event's metrics usually share a tags map, so each `tag_idx` is
     /// resolved to its row once. A `tag_idx` past the end is resolved per
     /// sample.

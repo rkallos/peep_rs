@@ -1,10 +1,11 @@
 //! `get_all_metrics`: every scheduler's rows merged by tags map, and encoded
 //! as Erlang maps of each metric's series.
 
-use crate::distribution::{self, Totals};
+use crate::distribution::Totals;
 use crate::error::StorageError;
 use crate::measurement::Measurement;
 use crate::metrics::{Kind, Metrics};
+use crate::peep::{metrics_map, series_map, BucketMaps, MetricTerms};
 use crate::rows::RowRef;
 use crate::series::Sample;
 use crate::shard::Shards;
@@ -22,12 +23,12 @@ struct MergedRow<'a> {
 }
 
 /// A map from each metric in `metric_terms` with at least one series to its
-/// series. `metric_terms` are the metrics Peep registered, in the same order.
+/// series.
 pub fn get_all_metrics<'a>(
     env: Env<'a>,
     shards: &Shards,
     metrics: &Metrics,
-    metric_terms: &[Term<'a>],
+    metric_terms: &MetricTerms<'a>,
 ) -> Result<Term<'a>, StorageError> {
     let merged = merge(env, shards);
 
@@ -60,16 +61,12 @@ pub fn get_all_metrics<'a>(
 
     for (metric_term, (tags, series)) in metric_terms.iter().zip(&series) {
         if !tags.is_empty() {
-            keys.push(*metric_term);
-            values.push(
-                Term::map_from_term_arrays(env, tags, series)
-                    .map_err(|_| StorageError::MapBuildFailed("series map"))?,
-            );
+            keys.push(metric_term);
+            values.push(series_map(env, tags, series)?);
         }
     }
 
-    Term::map_from_term_arrays(env, &keys, &values)
-        .map_err(|_| StorageError::MapBuildFailed("duplicate metric definitions"))
+    metrics_map(env, &keys, &values)
 }
 
 /// Every scheduler's rows, merged by tags map. A tags map is copied into
@@ -150,7 +147,7 @@ impl Merged {
 }
 
 struct SeriesEncoder<'a> {
-    buckets: Option<distribution::Encoder<'a>>,
+    buckets: Option<BucketMaps<'a>>,
 }
 
 impl<'a> SeriesEncoder<'a> {
@@ -160,7 +157,7 @@ impl<'a> SeriesEncoder<'a> {
         SeriesEncoder {
             buckets: kind
                 .layout()
-                .map(|layout| distribution::Encoder::new(env, layout)),
+                .map(|layout| BucketMaps::new(env, layout.upper_bounds())),
         }
     }
 
@@ -168,7 +165,9 @@ impl<'a> SeriesEncoder<'a> {
         match (merged, &mut self.buckets) {
             (Merged::Count(total), _) => Ok(total.encode(env)),
             (Merged::LastValue((_, value)), _) => Ok(value.encode(env)),
-            (Merged::Distribution(totals), Some(buckets)) => buckets.encode(env, totals),
+            (Merged::Distribution(totals), Some(buckets)) => {
+                buckets.encode(env, totals.counts(), totals.sum())
+            }
             (Merged::Distribution(_), None) => {
                 Err(StorageError::MapBuildFailed("distribution without buckets"))
             }
