@@ -89,10 +89,10 @@ fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rus
 
 fn insert_metrics(storage: &Storage, tag_results: Term, batch: Term) -> Result<(), StorageError> {
     let Registered { metrics, shards } = storage.registered()?;
-    let mut samples = shards.batch(TagResults::decode(tag_results)?);
+    let mut writer = shards.writer(TagResults::decode(tag_results)?);
 
     peep::for_each_sample(batch, |sample| {
-        metrics.record(&mut samples, sample.id, sample.value, sample.tag_idx)
+        metrics.record(&mut writer, sample.id, sample.value, sample.tag_idx)
     })
 }
 

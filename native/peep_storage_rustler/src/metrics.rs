@@ -6,7 +6,7 @@ use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
 use crate::peep::MetricDef;
-use crate::shard::Batch;
+use crate::shard::EventWriter;
 use crate::tally::Total;
 use rustler::Term;
 use std::mem::size_of;
@@ -55,25 +55,25 @@ impl Metrics {
         self.bounds.upper_bounds(buckets)
     }
 
-    /// Stores one sample of metric `id` under the batch's tags map at
+    /// Stores one sample of metric `id` under the event's tags map at
     /// `tag_idx`. The tags map is resolved only once the value is valid, so a
     /// rejected sample stores no tags.
     #[inline]
     pub fn record(
         &self,
-        batch: &mut Batch,
+        writer: &mut EventWriter,
         id: usize,
         value: Term,
         tag_idx: usize,
     ) -> Result<(), StorageError> {
         match self.kinds.get(id) {
-            Some(Kind::Counter) => batch.upsert(id, tag_idx, 1, Total::new, Total::add),
+            Some(Kind::Counter) => writer.upsert(id, tag_idx, 1, Total::new, Total::add),
             Some(Kind::Sum) => {
                 let delta = value
                     .decode()
                     .map_err(|_| StorageError::BadMeasurement("sum value must be an integer"))?;
 
-                batch.upsert(id, tag_idx, delta, Total::new, Total::add)
+                writer.upsert(id, tag_idx, delta, Total::new, Total::add)
             }
             Some(Kind::LastValue) => {
                 // A shard's samples are timestamped one insert at a time, so
@@ -81,7 +81,7 @@ impl Metrics {
                 let sample = (Instant::now(), Measurement::decode(value)?);
                 let apply = |last: &LastValue, sample| *last.lock() = sample;
 
-                batch.upsert(id, tag_idx, sample, LastValue::new, apply)
+                writer.upsert(id, tag_idx, sample, LastValue::new, apply)
             }
             Some(Kind::Distribution(buckets)) => {
                 let measurement = Measurement::decode(value)?;
@@ -95,7 +95,7 @@ impl Metrics {
                     histogram.record(&self.bounds, *buckets, sample);
                 };
 
-                batch.upsert(id, tag_idx, sample, make, apply)
+                writer.upsert(id, tag_idx, sample, make, apply)
             }
             None => Err(StorageError::UnknownMetricId(id)),
         }

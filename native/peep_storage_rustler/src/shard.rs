@@ -1,11 +1,11 @@
 //! The storage's data, split by scheduler. A scheduler's shard is the rows of
 //! the tags maps inserted on it, behind one lock:
 //!
-//! - An insert stores an event's samples through a `Batch`, which owns its
-//!   scheduler's shard. One insert at a time stores into a shard, which is
-//!   what lets it add to a tally without an atomic add. Owning a shard
-//!   doesn't exclude its readers, so a scrape never holds up an insert into
-//!   aggregates that exist. A new tags map or aggregate waits for the
+//! - An insert stores an event's samples through an `EventWriter`, which
+//!   owns its scheduler's shard. One insert at a time stores into a shard,
+//!   which is what lets it add to a tally without an atomic add. Owning a
+//!   shard doesn't exclude its readers, so a scrape never holds up an insert
+//!   into aggregates that exist. A new tags map or aggregate waits for the
 //!   readers to leave.
 //! - A prune owns a shard while it removes rows, so no insert stores into a
 //!   row that is gone.
@@ -40,8 +40,8 @@ impl Shards {
 
     /// Starts storing one event's samples on the calling scheduler.
     #[inline]
-    pub fn batch<'s, 'a>(&'s self, tags: TagResults<'a>) -> Batch<'s, 'a> {
-        Batch {
+    pub fn writer<'s, 'a>(&'s self, tags: TagResults<'a>) -> EventWriter<'s, 'a> {
+        EventWriter {
             rows: self.shards.current().own(),
             tags,
             resolved: [None; 8],
@@ -99,7 +99,7 @@ impl HeapSize for Shards {
 
 /// One event's samples being stored on one scheduler. Owns the scheduler's
 /// shard until dropped.
-pub struct Batch<'s, 'a> {
+pub struct EventWriter<'s, 'a> {
     rows: Owner<'s, Rows>,
     tags: TagResults<'a>,
     /// An event's metrics usually share a tags map, so each `tag_idx` is
@@ -108,7 +108,7 @@ pub struct Batch<'s, 'a> {
     resolved: [Option<RowPtr>; 8],
 }
 
-impl Batch<'_, '_> {
+impl EventWriter<'_, '_> {
     /// Stores a sample in the aggregate of `metric` under the event's tags
     /// map at `tag_idx`: `apply` adds it to the aggregate, or `make` builds a
     /// new aggregate from it.
@@ -126,7 +126,7 @@ impl Batch<'_, '_> {
             return Err(StorageError::UnknownMetricId(metric));
         };
 
-        // SAFETY: this batch owns the shard, so only it changes the rows,
+        // SAFETY: this writer owns the shard, so only it changes the rows,
         // and it doesn't before the borrow ends.
         match unsafe { row.borrow() }.find(metric, hint) {
             // A metric's aggregates are all of its type.
