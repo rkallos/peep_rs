@@ -9,6 +9,7 @@
 //! The rows are part of their scheduler's shard, whose lock guards them.
 
 use crate::flat::Flat;
+use crate::heap_size::HeapSize;
 use crate::series::Series;
 use crate::tags::{CopiedTags, StoredTags};
 use crate::term_store::TermStore;
@@ -281,6 +282,8 @@ pub struct Rows {
     store: TermStore,
     /// By metric id, for `RowRef::find`.
     hints: Box<[AtomicU32]>,
+    /// The number of series in the rows.
+    series: usize,
 }
 
 impl Rows {
@@ -291,6 +294,7 @@ impl Rows {
             hasher: DefaultHashBuilder::default(),
             store: TermStore::new(),
             hints: (0..metrics).map(|_| AtomicU32::new(0)).collect(),
+            series: 0,
         }
     }
 
@@ -383,6 +387,7 @@ impl Rows {
             hint.store(owner.get().header().len, Ordering::Relaxed);
         }
         owner.push(Entry { metric, series });
+        self.series += 1;
         owner.0
     }
 
@@ -425,8 +430,17 @@ impl Rows {
     /// The store has no per-term free, so reclaiming their tags maps means
     /// copying the survivors' into a fresh store and dropping the old.
     pub fn remove_doomed(&mut self) {
-        self.table
-            .retain(|row| !row.get().header().doomed.load(Ordering::Relaxed));
+        let mut removed = 0;
+        self.table.retain(|row| {
+            let header = row.get().header();
+            let doomed = header.doomed.load(Ordering::Relaxed);
+
+            if doomed {
+                removed += header.len as usize;
+            }
+            !doomed
+        });
+        self.series -= removed;
 
         let mut store = TermStore::new();
         for row in self.table.iter_mut() {
@@ -435,26 +449,26 @@ impl Rows {
         self.store = store;
     }
 
-    /// The number of series, and the memory they and their rows take.
+    /// The number of series in the rows.
+    pub fn series_count(&self) -> usize {
+        self.series
+    }
+}
+
+impl HeapSize for Rows {
     /// Counted per row and per series rather than by what is allocated, so
     /// that every new series adds to it.
-    pub fn size(&self) -> (usize, usize) {
-        let mut series = 0;
-        let mut memory = size_of_val(&*self.hints);
-
-        for row in self.iter() {
+    fn heap_size(&self) -> usize {
+        let rows = self.iter().map(|row| {
             let entries = row.entries();
+            let owned: usize = entries.iter().map(|entry| entry.series.heap_size()).sum();
 
-            series += entries.len();
-            memory += size_of::<Row>() + 1;
-            memory += size_of::<Header>() + size_of_val(entries) + size_of_val(row.flat());
-            memory += row.tags().size(&self.store);
-            memory += entries
-                .iter()
-                .map(|entry| entry.series.heap_size())
-                .sum::<usize>();
-        }
+            // A table entry and its control byte, then the block.
+            (size_of::<Row>() + 1)
+                + (size_of::<Header>() + size_of_val(entries) + size_of_val(row.flat()))
+                + owned
+        });
 
-        (series, memory)
+        size_of_val(&*self.hints) + self.store.heap_size() + rows.sum::<usize>()
     }
 }

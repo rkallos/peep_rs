@@ -2,6 +2,7 @@
 
 use crate::distribution::{self, Layout, Layouts};
 use crate::error::StorageError;
+use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
 use crate::peep::MetricDef;
 use crate::series::LastValue;
@@ -90,9 +91,11 @@ impl Metrics {
             None => Err(StorageError::UnknownMetricId(id)),
         }
     }
+}
 
-    pub fn memory(&self) -> usize {
-        self.kinds.len() * size_of::<Kind>() + self.layouts.memory()
+impl HeapSize for Metrics {
+    fn heap_size(&self) -> usize {
+        self.kinds.len() * size_of::<Kind>() + self.layouts.heap_size()
     }
 }
 

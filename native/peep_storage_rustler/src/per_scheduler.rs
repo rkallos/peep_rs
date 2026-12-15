@@ -2,6 +2,7 @@
 //! working on their own values never contend.
 
 use crate::ffi::scheduler_count;
+use crate::heap_size::HeapSize;
 use std::cell::Cell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,9 +56,12 @@ impl<T> PerScheduler<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.values.iter().map(|value| &value.0)
     }
+}
 
-    /// The values' own size, padding included, but not anything they point to.
-    pub fn memory(&self) -> usize {
+impl<T: HeapSize> HeapSize for PerScheduler<T> {
+    /// The values, padding included, and what they own.
+    fn heap_size(&self) -> usize {
         self.values.len() * size_of::<CachePadded<T>>()
+            + self.iter().map(HeapSize::heap_size).sum::<usize>()
     }
 }

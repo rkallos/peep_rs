@@ -1,6 +1,7 @@
 //! Distribution buckets: the boundaries and upper bounds Peep registers, and
 //! the counts recorded into them.
 
+use crate::heap_size::HeapSize;
 use crate::tally::{Count, Total};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -24,9 +25,11 @@ impl Layout {
     pub fn upper_bounds(&self) -> &[f64] {
         &self.upper_bounds
     }
+}
 
-    fn memory(&self) -> usize {
-        size_of::<Layout>() + (self.boundaries.len() + self.upper_bounds.len()) * size_of::<f64>()
+impl HeapSize for Layout {
+    fn heap_size(&self) -> usize {
+        (self.boundaries.len() + self.upper_bounds.len()) * size_of::<f64>()
     }
 }
 
@@ -57,9 +60,14 @@ impl Layouts {
         self.layouts.push(Arc::clone(&layout));
         layout
     }
+}
 
-    pub fn memory(&self) -> usize {
-        self.layouts.iter().map(|layout| layout.memory()).sum()
+impl HeapSize for Layouts {
+    fn heap_size(&self) -> usize {
+        self.layouts
+            .iter()
+            .map(|layout| size_of::<Layout>() + layout.heap_size())
+            .sum()
     }
 }
 
@@ -87,8 +95,10 @@ impl Cell {
         self.buckets[layout.bucket(value)].add(1);
         self.sum.add(rounded);
     }
+}
 
-    pub fn heap_size(&self) -> usize {
+impl HeapSize for Cell {
+    fn heap_size(&self) -> usize {
         self.buckets.len() * size_of::<Count>()
     }
 }

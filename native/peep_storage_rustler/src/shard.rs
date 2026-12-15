@@ -13,6 +13,7 @@
 //!   where they are.
 
 use crate::error::StorageError;
+use crate::heap_size::HeapSize;
 use crate::owned::{Owned, Owner, Reader};
 use crate::peep::TagResults;
 use crate::per_scheduler::PerScheduler;
@@ -66,20 +67,15 @@ impl Shards {
         }
     }
 
-    /// The number of series, counting a series once per scheduler it is on,
-    /// and the memory the shards take.
-    pub fn size(&self) -> (usize, usize) {
-        let mut size = 0;
-        let mut memory = self.shards.memory();
+    /// The number of series, counting a series once per scheduler it is on.
+    pub fn series_count(&self) -> usize {
+        self.readers().map(|rows| rows.series_count()).sum()
+    }
+}
 
-        for rows in self.readers() {
-            let (series, bytes) = rows.size();
-
-            size += series;
-            memory += bytes;
-        }
-
-        (size, memory)
+impl HeapSize for Shards {
+    fn heap_size(&self) -> usize {
+        self.shards.heap_size()
     }
 }
 

@@ -1,6 +1,7 @@
 //! One metric's series under one tags map, and the types of value it holds.
 
 use crate::distribution;
+use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
 use crate::tally::Total;
 use parking_lot::Mutex;
@@ -20,9 +21,8 @@ pub enum Series {
     Distribution(distribution::Cell),
 }
 
-impl Series {
-    /// The memory the series owns outside itself.
-    pub fn heap_size(&self) -> usize {
+impl HeapSize for Series {
+    fn heap_size(&self) -> usize {
         match self {
             Series::Total(_) => 0,
             Series::LastValue(_) => size_of::<LastValue>(),

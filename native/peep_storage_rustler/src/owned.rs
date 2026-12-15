@@ -14,6 +14,7 @@
 //! So an owner can change what the readers see only through the value's own
 //! atomics, or through `Owner::with_mut`.
 
+use crate::heap_size::HeapSize;
 use parking_lot::{RwLock, RwLockReadGuard};
 use std::cell::UnsafeCell;
 use std::hint::spin_loop;
@@ -73,6 +74,13 @@ impl<T> Owned<T> {
             value: unsafe { &*self.value.get() },
             _guard: guard,
         }
+    }
+}
+
+impl<T: HeapSize> HeapSize for Owned<T> {
+    /// Reads the value.
+    fn heap_size(&self) -> usize {
+        self.read().heap_size()
     }
 }
 

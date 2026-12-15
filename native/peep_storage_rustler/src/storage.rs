@@ -1,6 +1,7 @@
 //! A storage: the metrics Peep registers with it, and each scheduler's shard.
 
 use crate::error::StorageError;
+use crate::heap_size::HeapSize;
 use crate::metrics::Metrics;
 use crate::shard::Shards;
 use std::sync::OnceLock;
@@ -13,6 +14,12 @@ pub struct Storage {
 pub struct Registered {
     pub metrics: Metrics,
     pub shards: Shards,
+}
+
+impl HeapSize for Registered {
+    fn heap_size(&self) -> usize {
+        self.metrics.heap_size() + self.shards.heap_size()
+    }
 }
 
 impl Storage {

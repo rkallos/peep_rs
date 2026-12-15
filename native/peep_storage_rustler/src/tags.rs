@@ -43,11 +43,6 @@ impl StoredTags {
     pub fn move_to(&mut self, store: &mut TermStore) {
         self.term = store.store(self.term);
     }
-
-    /// The size of the tags map in `store`, which it is in.
-    pub fn size(&self, store: &TermStore) -> usize {
-        store.size_of(self.term)
-    }
 }
 
 /// A tags map copied into a NIF call's environment, and its hash.

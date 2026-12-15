@@ -16,7 +16,7 @@
 //! - `peep`: what Peep passes the NIFs, and the terms it gets back.
 //! - `resource`: the term a storage is handed to Elixir as.
 //! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
-//!   `error`, `atoms`: the pieces those share.
+//!   `error`, `atoms`, `heap_size`: the pieces those share.
 
 // Never panic; handle our own errors, so we avoid poisoning write locks. Errors
 // should raise exceptions and detach :telemetry handlers.
@@ -33,6 +33,7 @@ mod distribution;
 mod error;
 mod ffi;
 mod flat;
+mod heap_size;
 mod measurement;
 mod metrics;
 mod owned;
@@ -49,6 +50,7 @@ mod tally;
 mod term_store;
 
 use error::StorageError;
+use heap_size::HeapSize;
 use metrics::Metrics;
 use peep::{MetricTerms, StorageSize, TagResults};
 use rustler::sys::{enif_make_badarg, enif_raise_exception, ErlNifEnv, ErlNifTerm};
@@ -135,15 +137,13 @@ rustler::codegen_runtime::inventory::submit! {
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn storage_size(storage: &Storage) -> StorageSize {
-    let Ok(Registered { metrics, shards }) = storage.registered() else {
+    let Ok(registered) = storage.registered() else {
         return StorageSize { size: 0, memory: 0 };
     };
 
-    let (size, memory) = shards.size();
-
     StorageSize {
-        size,
-        memory: size_of::<Registered>() + metrics.memory() + memory,
+        size: registered.shards.series_count(),
+        memory: size_of::<Registered>() + registered.heap_size(),
     }
 }
 

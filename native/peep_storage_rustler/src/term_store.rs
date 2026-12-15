@@ -1,6 +1,7 @@
 //! Copies of terms kept outside any process, so they outlive the NIF call
 //! that handed them over.
 
+use crate::heap_size::HeapSize;
 use rustler::env::OwnedEnv;
 use rustler::sys::{enif_make_copy, ErlNifTerm};
 use rustler::{Env, Term};
@@ -10,7 +11,11 @@ use rustler::{Env, Term};
 ///
 /// The terms it hands back are valid only while the store lives, and only
 /// terms it handed back may be passed to its other methods.
-pub struct TermStore(OwnedEnv);
+pub struct TermStore {
+    env: OwnedEnv,
+    /// The size of the terms stored, measured as each is stored.
+    bytes: usize,
+}
 
 // SAFETY: `store` is the only operation that allocates in the environment, and
 // it takes `&mut self`, so it never runs while a stored term is read through
@@ -20,19 +25,28 @@ unsafe impl Sync for TermStore {}
 
 impl TermStore {
     pub fn new() -> Self {
-        TermStore(OwnedEnv::new())
+        TermStore {
+            env: OwnedEnv::new(),
+            bytes: 0,
+        }
     }
 
     pub fn store(&mut self, term: ErlNifTerm) -> ErlNifTerm {
-        self.0
-            .run(|owned| unsafe { enif_make_copy(owned.as_c_arg(), term) })
+        let (stored, bytes) = self.env.run(|owned| unsafe {
+            let stored = enif_make_copy(owned.as_c_arg(), term);
+            (stored, Term::new(owned, stored).size())
+        });
+        self.bytes += bytes;
+        stored
     }
 
     pub fn copy_out<'a>(&self, env: Env<'a>, term: ErlNifTerm) -> Term<'a> {
         unsafe { Term::new(env, enif_make_copy(env.as_c_arg(), term)) }
     }
+}
 
-    pub fn size_of(&self, term: ErlNifTerm) -> usize {
-        self.0.run(|owned| unsafe { Term::new(owned, term) }.size())
+impl HeapSize for TermStore {
+    fn heap_size(&self) -> usize {
+        self.bytes
     }
 }
