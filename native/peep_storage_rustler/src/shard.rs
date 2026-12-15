@@ -15,12 +15,13 @@
 use crate::aggregate::{Aggregate, AggregateType};
 use crate::error::StorageError;
 use crate::heap_size::HeapSize;
-use crate::owned::{Owned, Owner, Reader};
+use crate::owned::{Owned, Owner};
 use crate::peep::TagResults;
 use crate::per_scheduler::PerScheduler;
 use crate::rows::{RowPtr, Rows};
+use crate::tags::TagsTo;
 use parking_lot::Mutex;
-use rustler::Term;
+use rustler::{Env, Term};
 
 pub struct Shards {
     shards: PerScheduler<Owned<Rows>>,
@@ -47,9 +48,22 @@ impl Shards {
         }
     }
 
-    /// Each scheduler's rows, locked for reading as the iterator reaches them.
-    pub fn readers(&self) -> impl Iterator<Item = Reader<'_, Rows>> {
-        self.shards.iter().map(|shard| shard.read())
+    /// Every scheduler's aggregates, gathered under their tags maps and each
+    /// with its metric's id: `first` makes the merged value from the first
+    /// aggregate of a metric under a tags map, and `add` adds each other one
+    /// to it. A shard is read under its lock, one shard at a time.
+    pub fn merge<'a, M>(
+        &self,
+        env: Env<'a>,
+        first: impl Fn(&Aggregate) -> M,
+        add: impl Fn(&mut M, &Aggregate),
+    ) -> TagsTo<'a, Vec<(usize, M)>> {
+        let mut merged = TagsTo::default();
+
+        for shard in self.shards.iter() {
+            shard.read().merge_into(env, &mut merged, &first, &add);
+        }
+        merged
     }
 
     /// Removes every tags map matching one of `patterns`, and every metric's
@@ -70,7 +84,10 @@ impl Shards {
     /// The number of aggregates, counting an aggregate once per scheduler it
     /// is on.
     pub fn aggregate_count(&self) -> usize {
-        self.readers().map(|rows| rows.aggregate_count()).sum()
+        self.shards
+            .iter()
+            .map(|shard| shard.read().aggregate_count())
+            .sum()
     }
 }
 

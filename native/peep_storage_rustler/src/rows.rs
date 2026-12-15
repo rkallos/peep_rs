@@ -11,7 +11,7 @@
 use crate::aggregate::Aggregate;
 use crate::flat::Flat;
 use crate::heap_size::HeapSize;
-use crate::tags::{CopiedTags, StoredTags};
+use crate::tags::{StoredTags, TagsTo};
 use crate::term_store::TermStore;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use rustler::types::map::MapIterator;
@@ -104,11 +104,11 @@ impl<'a> RowRef<'a> {
     }
 
     /// Where the row's block is.
-    pub fn address(self) -> usize {
+    fn address(self) -> usize {
         self.ptr.0.as_ptr() as usize
     }
 
-    pub fn tags(self) -> &'a StoredTags {
+    fn tags(self) -> &'a StoredTags {
         &self.header().tags
     }
 
@@ -151,7 +151,7 @@ impl<'a> RowRef<'a> {
     }
 
     /// Each of the row's aggregates, with its metric's id.
-    pub fn aggregates(self) -> impl ExactSizeIterator<Item = (usize, &'a Aggregate)> {
+    fn aggregates(self) -> impl ExactSizeIterator<Item = (usize, &'a Aggregate)> {
         self.entries()
             .iter()
             .map(|entry| (entry.metric, &entry.aggregate))
@@ -391,13 +391,43 @@ impl Rows {
         owner.0
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = RowRef<'_>> {
+    fn iter(&self) -> impl Iterator<Item = RowRef<'_>> {
         self.table.iter().map(Row::get)
     }
 
-    /// Copies a row's tags map into `env`.
-    pub fn copy<'a>(&self, env: Env<'a>, tags: &StoredTags) -> CopiedTags<'a> {
-        tags.copy(&self.store, env)
+    /// Gathers the rows' aggregates into `merged`, under their tags maps and
+    /// each with its metric's id: `first` makes the merged value from the
+    /// first aggregate of a metric under a tags map, and `add` adds each
+    /// other one to it.
+    pub fn merge_into<'a, M>(
+        &self,
+        env: Env<'a>,
+        merged: &mut TagsTo<'a, Vec<(usize, M)>>,
+        first: impl Fn(&Aggregate) -> M,
+        add: impl Fn(&mut M, &Aggregate),
+    ) {
+        // Blocks are read in the order they lie in memory, not the order
+        // their hashes put them in.
+        let mut in_order: Vec<RowRef> = self.iter().collect();
+        in_order.sort_unstable_by_key(|row| row.address());
+
+        for row in in_order {
+            let aggregates = row.aggregates();
+            if aggregates.len() == 0 {
+                continue;
+            }
+
+            let into = merged.entry(env, &self.store, row.tags(), || {
+                Vec::with_capacity(aggregates.len())
+            });
+
+            for (metric, aggregate) in aggregates {
+                match into.iter_mut().find(|(seen, _)| *seen == metric) {
+                    Some((_, merged)) => add(merged, aggregate),
+                    None => into.push((metric, first(aggregate))),
+                }
+            }
+        }
     }
 
     /// Dooms the rows whose tags maps match one of `patterns`, and returns
@@ -410,7 +440,7 @@ impl Rows {
         let mut any = false;
 
         for row in self.iter() {
-            let tags = row.tags().copy(&self.store, env).term();
+            let tags = row.tags().copy(&self.store, env);
             let matches = patterns.iter().any(|pattern| {
                 MapIterator::new(*pattern).is_some_and(|mut pairs| {
                     pairs.all(|(name, value)| tags.map_get(name).is_ok_and(|found| found == value))
