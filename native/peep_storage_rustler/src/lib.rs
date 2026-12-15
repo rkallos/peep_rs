@@ -5,13 +5,13 @@
 //!
 //! - `shard`: the data split by scheduler, and the locking that keeps
 //!   inserts, prunes and scrapes consistent.
-//! - `rows`: a scheduler's series, by tags map.
-//! - `series`: a series' value.
+//! - `rows`: a scheduler's aggregates, by tags map.
+//! - `aggregate`: one metric's value under one tags map.
 //! - `tags`: a tags map as a key.
 //! - `flat`: small tags maps flattened into words, to find them quickly.
 //! - `metrics`: the registered metrics.
 //! - `distribution`: distribution buckets, from registration to scrape.
-//! - `scrape`: merging series across schedulers into the maps Peep returns.
+//! - `scrape`: merging aggregates across schedulers into the maps Peep returns.
 //! - `storage`: a storage's registered metrics and shards.
 //! - `peep`: what Peep passes the NIFs, and the terms it gets back.
 //! - `resource`: the term a storage is handed to Elixir as.
@@ -28,6 +28,7 @@
     clippy::unimplemented
 )]
 
+mod aggregate;
 mod atoms;
 mod distribution;
 mod error;
@@ -42,7 +43,6 @@ mod per_scheduler;
 mod resource;
 mod rows;
 mod scrape;
-mod series;
 mod shard;
 mod storage;
 mod tags;
@@ -142,7 +142,7 @@ fn storage_size(storage: &Storage) -> StorageSize {
     };
 
     StorageSize {
-        size: registered.shards.series_count(),
+        size: registered.shards.aggregate_count(),
         memory: size_of::<Registered>() + registered.heap_size(),
     }
 }

@@ -1,29 +1,29 @@
 //! `get_all_metrics`: every scheduler's rows merged by tags map, and encoded
-//! as Erlang maps of each metric's series.
+//! as Erlang maps of each metric's aggregates.
 
+use crate::aggregate::Aggregate;
 use crate::distribution::Totals;
 use crate::error::StorageError;
 use crate::measurement::Measurement;
 use crate::metrics::{Kind, Metrics};
-use crate::peep::{metrics_map, series_map, BucketMaps, MetricTerms};
+use crate::peep::{aggregates_map, metrics_map, BucketMaps, MetricTerms};
 use crate::rows::RowRef;
-use crate::series::Series;
 use crate::shard::Shards;
 use crate::tags::CopiedTags;
 use hashbrown::HashTable;
 use rustler::{Encoder as _, Env, Term};
 use std::time::Instant;
 
-/// A tags map's series merged across schedulers.
+/// A tags map's aggregates merged across schedulers.
 struct MergedRow<'a> {
     /// The tags map, copied into the scrape's environment.
     tags: CopiedTags<'a>,
-    /// Each series, with its metric's id.
-    series: Vec<(usize, Merged)>,
+    /// Each aggregate, with its metric's id.
+    aggregates: Vec<(usize, Merged)>,
 }
 
-/// A map from each metric in `metric_terms` with at least one series to its
-/// series.
+/// A map from each metric in `metric_terms` with at least one aggregate to
+/// its aggregates.
 pub fn get_all_metrics<'a>(
     env: Env<'a>,
     shards: &Shards,
@@ -32,20 +32,20 @@ pub fn get_all_metrics<'a>(
 ) -> Result<Term<'a>, StorageError> {
     let merged = merge(env, shards);
 
-    // Each metric's tags maps and the values of its series under them.
-    let mut series: Vec<(Vec<Term>, Vec<Term>)> =
+    // Each metric's tags maps and its encoded aggregates under them.
+    let mut encoded: Vec<(Vec<Term>, Vec<Term>)> =
         (0..metrics.len()).map(|_| Default::default()).collect();
-    // Each distribution's bucket maps, made when its first series is encoded.
+    // Each distribution's bucket maps, made when it first encodes an aggregate.
     let mut bucket_maps: Vec<Option<BucketMaps>> = (0..metrics.len()).map(|_| None).collect();
     let kinds: Vec<_> = metrics.kinds().collect();
 
     for row in &merged {
         let tags = row.tags.term();
 
-        for (metric, merged) in &row.series {
+        for (metric, merged) in &row.aggregates {
             let (Some(kind), Some((keys, values)), Some(bucket_maps)) = (
                 kinds.get(*metric),
-                series.get_mut(*metric),
+                encoded.get_mut(*metric),
                 bucket_maps.get_mut(*metric),
             ) else {
                 continue;
@@ -69,10 +69,10 @@ pub fn get_all_metrics<'a>(
     let mut keys = Vec::new();
     let mut values = Vec::new();
 
-    for (metric_term, (tags, series)) in metric_terms.iter().zip(&series) {
+    for (metric_term, (tags, aggregates)) in metric_terms.iter().zip(&encoded) {
         if !tags.is_empty() {
             keys.push(metric_term);
-            values.push(series_map(env, tags, series)?);
+            values.push(aggregates_map(env, tags, aggregates)?);
         }
     }
 
@@ -91,8 +91,8 @@ fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
         in_order.sort_unstable_by_key(|row| row.address());
 
         for row in in_order.iter().copied() {
-            let series = row.series();
-            if series.len() == 0 {
+            let aggregates = row.aggregates();
+            if aggregates.len() == 0 {
                 continue;
             }
 
@@ -105,17 +105,17 @@ fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
                         hash,
                         MergedRow {
                             tags: rows.copy(env, row.tags()),
-                            series: Vec::with_capacity(series.len()),
+                            aggregates: Vec::with_capacity(aggregates.len()),
                         },
                         |seen| seen.tags.hash(),
                     )
                     .into_mut(),
             };
 
-            for (metric, series) in series {
-                match into.series.iter_mut().find(|(seen, _)| *seen == metric) {
-                    Some((_, merged)) => merged.add(series),
-                    None => into.series.push((metric, Merged::first(series))),
+            for (metric, aggregate) in aggregates {
+                match into.aggregates.iter_mut().find(|(seen, _)| *seen == metric) {
+                    Some((_, merged)) => merged.add(aggregate),
+                    None => into.aggregates.push((metric, Merged::first(aggregate))),
                 }
             }
         }
@@ -124,8 +124,8 @@ fn merge<'a>(env: Env<'a>, shards: &Shards) -> HashTable<MergedRow<'a>> {
     merged
 }
 
-/// A series merged with the same series on the other schedulers. Counts and
-/// sums add, and the newer last value wins.
+/// An aggregate merged with the same aggregate on the other schedulers.
+/// Counts and sums add, and the newer last value wins.
 enum Merged {
     Total(i64),
     LastValue((Instant, Measurement)),
@@ -133,29 +133,29 @@ enum Merged {
 }
 
 impl Merged {
-    /// The merged value of a series, from the first scheduler it is on.
-    fn first(series: &Series) -> Self {
-        match series {
-            Series::Total(total) => Merged::Total(total.get()),
-            Series::LastValue(last) => Merged::LastValue(*last.lock()),
-            Series::Distribution(cell) => Merged::Distribution(Totals::new(cell)),
+    /// The merged value of an aggregate, from the first scheduler it is on.
+    fn first(aggregate: &Aggregate) -> Self {
+        match aggregate {
+            Aggregate::Total(total) => Merged::Total(total.get()),
+            Aggregate::LastValue(last) => Merged::LastValue(*last.lock()),
+            Aggregate::Distribution(cell) => Merged::Distribution(Totals::new(cell)),
         }
     }
 
-    /// A metric's series all hold its type of value, so mismatched types
-    /// don't occur.
-    fn add(&mut self, series: &Series) {
-        match (self, series) {
-            (Merged::Total(merged), Series::Total(total)) => {
+    /// A metric's aggregates are all of its type, so mismatched types don't
+    /// occur.
+    fn add(&mut self, aggregate: &Aggregate) {
+        match (self, aggregate) {
+            (Merged::Total(merged), Aggregate::Total(total)) => {
                 *merged = merged.wrapping_add(total.get());
             }
-            (Merged::LastValue(newest), Series::LastValue(last)) => {
+            (Merged::LastValue(newest), Aggregate::LastValue(last)) => {
                 let last = *last.lock();
                 if last.0 > newest.0 {
                     *newest = last;
                 }
             }
-            (Merged::Distribution(totals), Series::Distribution(cell)) => totals.add(cell),
+            (Merged::Distribution(totals), Aggregate::Distribution(cell)) => totals.add(cell),
             _ => {}
         }
     }

@@ -71,7 +71,7 @@ impl HeapSize for Layouts {
     }
 }
 
-/// One series' counts: one per bucket, the overflow bucket last, and the sum
+/// One aggregate's counts: one per bucket, the overflow bucket last, and the sum
 /// of the values recorded.
 pub struct Cell {
     buckets: Box<[Count]>,
@@ -103,7 +103,7 @@ impl HeapSize for Cell {
     }
 }
 
-/// A series' counts summed across schedulers.
+/// An aggregate's counts summed across schedulers.
 pub struct Totals {
     buckets: Vec<u64>,
     sum: i64,

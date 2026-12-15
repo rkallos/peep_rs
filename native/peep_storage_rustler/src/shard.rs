@@ -5,20 +5,20 @@
 //!   scheduler's shard. One insert at a time stores into a shard, which is
 //!   what lets it add to a tally without an atomic add. Owning a shard
 //!   doesn't exclude its readers, so a scrape never holds up an insert into
-//!   series that exist. A new tags map or series waits for the readers to
-//!   leave.
+//!   aggregates that exist. A new tags map or aggregate waits for the
+//!   readers to leave.
 //! - A prune owns a shard while it removes rows, so no insert stores into a
 //!   row that is gone.
 //! - A scrape and `storage_size` read a shard, so the rows they read stay
 //!   where they are.
 
+use crate::aggregate::{Aggregate, AggregateType};
 use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::owned::{Owned, Owner, Reader};
 use crate::peep::TagResults;
 use crate::per_scheduler::PerScheduler;
 use crate::rows::{RowPtr, Rows};
-use crate::series::{Series, Stored};
 use parking_lot::Mutex;
 use rustler::Term;
 
@@ -53,7 +53,7 @@ impl Shards {
     }
 
     /// Removes every tags map matching one of `patterns`, and every metric's
-    /// series under it.
+    /// aggregate under it.
     ///
     /// Matching only reads a shard, so one with no match never blocks
     /// inserts.
@@ -67,9 +67,10 @@ impl Shards {
         }
     }
 
-    /// The number of series, counting a series once per scheduler it is on.
-    pub fn series_count(&self) -> usize {
-        self.readers().map(|rows| rows.series_count()).sum()
+    /// The number of aggregates, counting an aggregate once per scheduler it
+    /// is on.
+    pub fn aggregate_count(&self) -> usize {
+        self.readers().map(|rows| rows.aggregate_count()).sum()
     }
 }
 
@@ -91,11 +92,11 @@ pub struct Batch<'s, 'a> {
 }
 
 impl Batch<'_, '_> {
-    /// Stores a sample in the series of `metric` under the event's tags map
-    /// at `tag_idx`: `apply` adds it to the series' value, or `make` builds
-    /// the value of a new series from it.
+    /// Stores a sample in the aggregate of `metric` under the event's tags
+    /// map at `tag_idx`: `apply` adds it to the aggregate, or `make` builds a
+    /// new aggregate from it.
     #[inline]
-    pub fn upsert<V: Stored, S>(
+    pub fn upsert<V: AggregateType, S>(
         &mut self,
         metric: usize,
         tag_idx: usize,
@@ -111,21 +112,21 @@ impl Batch<'_, '_> {
         // SAFETY: this batch owns the shard, so only it changes the rows,
         // and it doesn't before the borrow ends.
         match unsafe { row.borrow() }.find(metric, hint) {
-            // A metric's series all hold its type of value.
-            Some(series) => {
-                if let Some(value) = V::of(series) {
+            // A metric's aggregates are all of its type.
+            Some(aggregate) => {
+                if let Some(value) = V::of(aggregate) {
                     apply(value, sample);
                 }
             }
-            None => self.insert(metric, row, make(sample).into_series()),
+            None => self.insert(metric, row, make(sample).into_aggregate()),
         }
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn insert(&mut self, metric: usize, row: RowPtr, series: Series) {
-        let moved = self.rows.with_mut(|rows| rows.push(row, metric, series));
+    fn insert(&mut self, metric: usize, row: RowPtr, aggregate: Aggregate) {
+        let moved = self.rows.with_mut(|rows| rows.push(row, metric, aggregate));
 
         for resolved in &mut self.resolved {
             if *resolved == Some(row) {

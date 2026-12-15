@@ -1,11 +1,11 @@
 //! The registered metrics, and recording their samples.
 
+use crate::aggregate::LastValue;
 use crate::distribution::{self, Layout, Layouts};
 use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
 use crate::peep::MetricDef;
-use crate::series::LastValue;
 use crate::shard::Batch;
 use crate::tally::Total;
 use rustler::Term;

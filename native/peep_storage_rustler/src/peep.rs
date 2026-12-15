@@ -111,8 +111,8 @@ pub fn for_each_item<'a>(
     }
 }
 
-/// The metrics a scrape returns series for: `ids_to_metrics`, the same tuple
-/// Peep registered.
+/// The metrics a scrape returns aggregates for: `ids_to_metrics`, the same
+/// tuple Peep registered.
 pub struct MetricTerms<'a>(TupleElements<'a>);
 
 impl<'a> MetricTerms<'a> {
@@ -128,29 +128,30 @@ impl<'a> MetricTerms<'a> {
     }
 }
 
-/// A scrape's result: a map from each metric with series to its series map.
+/// A scrape's result: a map from each metric with aggregates to its
+/// aggregates map.
 pub fn metrics_map<'a>(
     env: Env<'a>,
     metrics: &[Term<'a>],
-    series_maps: &[Term<'a>],
+    aggregates_maps: &[Term<'a>],
 ) -> Result<Term<'a>, StorageError> {
-    Term::map_from_term_arrays(env, metrics, series_maps)
+    Term::map_from_term_arrays(env, metrics, aggregates_maps)
         .map_err(|_| StorageError::MapBuildFailed("duplicate metric definitions"))
 }
 
-/// A metric's series map: from each tags map to its series' value.
-pub fn series_map<'a>(
+/// A metric's aggregates map: from each tags map to its aggregate.
+pub fn aggregates_map<'a>(
     env: Env<'a>,
     tags: &[Term<'a>],
     values: &[Term<'a>],
 ) -> Result<Term<'a>, StorageError> {
     Term::map_from_term_arrays(env, tags, values)
-        .map_err(|_| StorageError::MapBuildFailed("series map"))
+        .map_err(|_| StorageError::MapBuildFailed("aggregates map"))
 }
 
-/// A distribution series' value: a map from each bucket's upper bound in
+/// A distribution aggregate's value: a map from each bucket's upper bound in
 /// bucket order, then `:infinity` for the overflow bucket, to its count, and
-/// from `:sum` to the sum. One set of keys is shared by every series of a
+/// from `:sum` to the sum. One set of keys is shared by every aggregate of a
 /// distribution.
 pub struct BucketMaps<'a> {
     keys: Vec<Term<'a>>,

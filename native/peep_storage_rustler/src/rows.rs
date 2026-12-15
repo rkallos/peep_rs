@@ -1,16 +1,16 @@
-//! One scheduler's series, by tags map.
+//! One scheduler's aggregates, by tags map.
 //!
-//! A row holds a tags map and the series of every metric that has a sample
-//! under it, in one block of memory: a header, the series, then the tags
-//! map's `Flat` key. So finding a series reads the table of rows and then one
-//! block. An event's metrics mostly share a tags map, so its samples land in
-//! one row, next to each other, and pruning a tags map drops its row.
+//! A row holds a tags map and the aggregate of every metric that has a sample
+//! under it, in one block of memory: a header, the aggregates, then the tags
+//! map's `Flat` key. So finding an aggregate reads the table of rows and then
+//! one block. An event's metrics mostly share a tags map, so its samples land
+//! in one row, next to each other, and pruning a tags map drops its row.
 //!
 //! The rows are part of their scheduler's shard, whose lock guards them.
 
+use crate::aggregate::Aggregate;
 use crate::flat::Flat;
 use crate::heap_size::HeapSize;
-use crate::series::Series;
 use crate::tags::{CopiedTags, StoredTags};
 use crate::term_store::TermStore;
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 struct Entry {
     /// The metric's id.
     metric: usize,
-    series: Series,
+    aggregate: Aggregate,
 }
 
 /// What a row's block starts with. `capacity` entries follow it, the first
@@ -130,31 +130,31 @@ impl<'a> RowRef<'a> {
         }
     }
 
-    /// The series of `metric`. `hint` is where the metric's series was in the
-    /// last row asked for it, which is where it is in most rows.
+    /// The aggregate of `metric`. `hint` is where the metric's aggregate was
+    /// in the last row asked for it, which is where it is in most rows.
     #[inline]
-    pub fn find(self, metric: usize, hint: &AtomicU32) -> Option<&'a Series> {
+    pub fn find(self, metric: usize, hint: &AtomicU32) -> Option<&'a Aggregate> {
         let entries = self.entries();
 
         match entries.get(hint.load(Ordering::Relaxed) as usize) {
-            Some(entry) if entry.metric == metric => Some(&entry.series),
+            Some(entry) if entry.metric == metric => Some(&entry.aggregate),
             _ => Self::search(entries, metric, hint),
         }
     }
 
     #[cold]
-    fn search(entries: &'a [Entry], metric: usize, hint: &AtomicU32) -> Option<&'a Series> {
+    fn search(entries: &'a [Entry], metric: usize, hint: &AtomicU32) -> Option<&'a Aggregate> {
         let at = entries.iter().position(|entry| entry.metric == metric)?;
 
         hint.store(at as u32, Ordering::Relaxed);
-        Some(&entries[at].series)
+        Some(&entries[at].aggregate)
     }
 
-    /// Each of the row's series, with its metric's id.
-    pub fn series(self) -> impl ExactSizeIterator<Item = (usize, &'a Series)> {
+    /// Each of the row's aggregates, with its metric's id.
+    pub fn aggregates(self) -> impl ExactSizeIterator<Item = (usize, &'a Aggregate)> {
         self.entries()
             .iter()
-            .map(|entry| (entry.metric, &entry.series))
+            .map(|entry| (entry.metric, &entry.aggregate))
     }
 }
 
@@ -167,7 +167,7 @@ unsafe impl Send for Row {}
 unsafe impl Sync for Row {}
 
 impl Row {
-    /// A row of no series, with room for one.
+    /// A row of no aggregates, with room for one.
     fn new(tags: StoredTags, flat: &[u64]) -> Self {
         let layout = RowPtr::layout(1, flat.len());
 
@@ -282,8 +282,8 @@ pub struct Rows {
     store: TermStore,
     /// By metric id, for `RowRef::find`.
     hints: Box<[AtomicU32]>,
-    /// The number of series in the rows.
-    series: usize,
+    /// The number of aggregates in the rows.
+    aggregates: usize,
 }
 
 impl Rows {
@@ -294,7 +294,7 @@ impl Rows {
             hasher: DefaultHashBuilder::default(),
             store: TermStore::new(),
             hints: (0..metrics).map(|_| AtomicU32::new(0)).collect(),
-            series: 0,
+            aggregates: 0,
         }
     }
 
@@ -368,15 +368,15 @@ impl Rows {
         ptr
     }
 
-    /// Where `metric`'s series was in the last row asked for it.
+    /// Where `metric`'s aggregate was in the last row asked for it.
     #[inline]
     pub fn hint(&self, metric: usize) -> Option<&AtomicU32> {
         self.hints.get(metric)
     }
 
-    /// Adds a series that `RowRef::find` did not find to `row`, one of these
-    /// rows. Returns where the row is afterwards.
-    pub fn push(&mut self, row: RowPtr, metric: usize, series: Series) -> RowPtr {
+    /// Adds an aggregate that `RowRef::find` did not find to `row`, one of
+    /// these rows. Returns where the row is afterwards.
+    pub fn push(&mut self, row: RowPtr, metric: usize, aggregate: Aggregate) -> RowPtr {
         // SAFETY: `&mut self` keeps the row where it is until it is pushed to.
         let hash = Self::hash(&self.hasher, unsafe { row.borrow() });
         let Some(owner) = self.table.find_mut(hash, |candidate| candidate.0 == row) else {
@@ -386,8 +386,8 @@ impl Rows {
         if let Some(hint) = self.hints.get(metric) {
             hint.store(owner.get().header().len, Ordering::Relaxed);
         }
-        owner.push(Entry { metric, series });
-        self.series += 1;
+        owner.push(Entry { metric, aggregate });
+        self.aggregates += 1;
         owner.0
     }
 
@@ -440,7 +440,7 @@ impl Rows {
             }
             !doomed
         });
-        self.series -= removed;
+        self.aggregates -= removed;
 
         let mut store = TermStore::new();
         for row in self.table.iter_mut() {
@@ -449,19 +449,22 @@ impl Rows {
         self.store = store;
     }
 
-    /// The number of series in the rows.
-    pub fn series_count(&self) -> usize {
-        self.series
+    /// The number of aggregates in the rows.
+    pub fn aggregate_count(&self) -> usize {
+        self.aggregates
     }
 }
 
 impl HeapSize for Rows {
-    /// Counted per row and per series rather than by what is allocated, so
-    /// that every new series adds to it.
+    /// Counted per row and per aggregate rather than by what is allocated, so
+    /// that every new aggregate adds to it.
     fn heap_size(&self) -> usize {
         let rows = self.iter().map(|row| {
             let entries = row.entries();
-            let owned: usize = entries.iter().map(|entry| entry.series.heap_size()).sum();
+            let owned: usize = entries
+                .iter()
+                .map(|entry| entry.aggregate.heap_size())
+                .sum();
 
             // A table entry and its control byte, then the block.
             (size_of::<Row>() + 1)
