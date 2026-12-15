@@ -18,7 +18,7 @@ static TYPE: AtomicPtr<ErlNifResourceType> = AtomicPtr::new(ptr::null_mut());
 /// A resource holds a pointer to its storage rather than the storage, read
 /// and written unaligned, so that nothing depends on how ERTS aligns a
 /// resource.
-type Slot = *mut Storage;
+type MutStorage = *mut Storage;
 
 /// Registers the resource type. Only for the NIF library's `load` callback.
 pub fn open(env: Env) -> bool {
@@ -38,15 +38,17 @@ pub fn open(env: Env) -> bool {
 }
 
 unsafe extern "C" fn destructor(_env: *mut ErlNifEnv, resource: *mut c_void) {
-    drop(Box::from_raw(resource.cast::<Slot>().read_unaligned()));
+    drop(Box::from_raw(
+        resource.cast::<MutStorage>().read_unaligned(),
+    ));
 }
 
 /// A term that owns `storage`, which is dropped once the term is collected.
 pub fn make(env: Env, storage: Storage) -> Term {
     unsafe {
-        let resource = enif_alloc_resource(TYPE.load(Ordering::Relaxed), size_of::<Slot>());
+        let resource = enif_alloc_resource(TYPE.load(Ordering::Relaxed), size_of::<MutStorage>());
         resource
-            .cast::<Slot>()
+            .cast::<MutStorage>()
             .write_unaligned(Box::into_raw(Box::new(storage)));
 
         // The term keeps the resource alive from here on.
@@ -70,5 +72,5 @@ pub fn get<'a>(term: Term<'a>) -> Option<&'a Storage> {
     };
 
     // The term outlives 'a, and its resource the term.
-    (found == 1).then(|| unsafe { &*resource.cast::<Slot>().read_unaligned() })
+    (found == 1).then(|| unsafe { &*resource.cast::<MutStorage>().read_unaligned() })
 }
