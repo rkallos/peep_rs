@@ -74,7 +74,7 @@ impl<'a> TagResults<'a> {
 }
 
 /// One sample of an event.
-pub struct Item<'a> {
+pub struct Sample<'a> {
     pub id: usize,
     pub value: Term<'a>,
     pub tag_idx: usize,
@@ -84,9 +84,9 @@ pub struct Item<'a> {
 /// `{id, metric, value, tag_idx}` tuples, until `f` fails. `metric` is unused
 /// here; it stays in the item shape because the ETS backends dispatch on it.
 #[inline]
-pub fn for_each_item<'a>(
+pub fn for_each_sample<'a>(
     mut batch: Term<'a>,
-    mut f: impl FnMut(Item<'a>) -> Result<(), StorageError>,
+    mut f: impl FnMut(Sample<'a>) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     const BAD_ITEM: StorageError =
         StorageError::BadArgument("batch items must be {id, metric, value, tag_idx} tuples");
@@ -96,7 +96,7 @@ pub fn for_each_item<'a>(
             .and_then(|item| item.all())
             .ok_or(BAD_ITEM)?;
 
-        f(Item {
+        f(Sample {
             id: id.decode().map_err(|_| BAD_ITEM)?,
             value,
             tag_idx: tag_idx.decode().map_err(|_| BAD_ITEM)?,

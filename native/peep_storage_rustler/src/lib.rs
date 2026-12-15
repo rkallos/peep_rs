@@ -91,8 +91,8 @@ fn insert_metrics(storage: &Storage, tag_results: Term, batch: Term) -> Result<(
     let Registered { metrics, shards } = storage.registered()?;
     let mut samples = shards.batch(TagResults::decode(tag_results)?);
 
-    peep::for_each_item(batch, |item| {
-        metrics.record(&mut samples, item.id, item.value, item.tag_idx)
+    peep::for_each_sample(batch, |sample| {
+        metrics.record(&mut samples, sample.id, sample.value, sample.tag_idx)
     })
 }
 
