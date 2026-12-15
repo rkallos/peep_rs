@@ -1,7 +1,7 @@
 //! The registered metrics, and recording their samples.
 
 use crate::aggregate::LastValue;
-use crate::distribution::{self, Bounds, BoundsBuilder, Buckets};
+use crate::distribution::{Bounds, BoundsBuilder, Buckets, Histogram};
 use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
@@ -87,12 +87,12 @@ impl Metrics {
                 let measurement = Measurement::decode(value)?;
                 let sample = (measurement.as_f64(), measurement.rounded()?);
                 let make = |sample| {
-                    let cell = distribution::Cell::new(*buckets);
-                    cell.record(&self.bounds, *buckets, sample);
-                    cell
+                    let histogram = Histogram::new(*buckets);
+                    histogram.record(&self.bounds, *buckets, sample);
+                    histogram
                 };
-                let apply = |cell: &distribution::Cell, sample| {
-                    cell.record(&self.bounds, *buckets, sample);
+                let apply = |histogram: &Histogram, sample| {
+                    histogram.record(&self.bounds, *buckets, sample);
                 };
 
                 batch.upsert(id, tag_idx, sample, make, apply)

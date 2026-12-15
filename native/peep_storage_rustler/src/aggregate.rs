@@ -1,7 +1,7 @@
 //! Aggregates: one metric's samples under one tags map, combined into one
 //! value, and the types that value can be.
 
-use crate::distribution;
+use crate::distribution::Histogram;
 use crate::heap_size::HeapSize;
 use crate::measurement::Measurement;
 use crate::tally::Total;
@@ -19,7 +19,7 @@ pub enum Aggregate {
     Total(Total),
     /// Boxed, being the largest and the least common.
     LastValue(Box<LastValue>),
-    Distribution(distribution::Cell),
+    Histogram(Histogram),
 }
 
 impl HeapSize for Aggregate {
@@ -27,7 +27,7 @@ impl HeapSize for Aggregate {
         match self {
             Aggregate::Total(_) => 0,
             Aggregate::LastValue(_) => size_of::<LastValue>(),
-            Aggregate::Distribution(cell) => cell.heap_size(),
+            Aggregate::Histogram(histogram) => histogram.heap_size(),
         }
     }
 }
@@ -67,16 +67,16 @@ impl AggregateType for LastValue {
     }
 }
 
-impl AggregateType for distribution::Cell {
+impl AggregateType for Histogram {
     #[inline]
     fn of(aggregate: &Aggregate) -> Option<&Self> {
         match aggregate {
-            Aggregate::Distribution(cell) => Some(cell),
+            Aggregate::Histogram(histogram) => Some(histogram),
             _ => None,
         }
     }
 
     fn into_aggregate(self) -> Aggregate {
-        Aggregate::Distribution(self)
+        Aggregate::Histogram(self)
     }
 }

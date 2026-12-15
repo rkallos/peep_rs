@@ -95,15 +95,17 @@ impl BoundsBuilder {
 }
 
 /// One aggregate's counts: one per bucket, the overflow bucket last, and the
-/// sum of the values recorded.
-pub struct Cell {
-    buckets: Box<[Count]>,
-    sum: Total,
+/// sum of the values recorded. A scheduler's are tallies, which inserts add
+/// to while scrapes read them; a scrape merges them into a `Histogram<u64,
+/// i64>`.
+pub struct Histogram<C = Count, S = Total> {
+    buckets: Box<[C]>,
+    sum: S,
 }
 
-impl Cell {
+impl Histogram {
     pub fn new(buckets: Buckets) -> Self {
-        Cell {
+        Histogram {
             buckets: (0..=buckets.len).map(|_| Count::new(0)).collect(),
             sum: Total::new(0),
         }
@@ -116,21 +118,17 @@ impl Cell {
         self.buckets[bounds.bucket(buckets, value)].add(1);
         self.sum.add(rounded);
     }
-}
 
-impl HeapSize for Cell {
-    fn heap_size(&self) -> usize {
-        self.buckets.len() * size_of::<Count>()
+    /// The counts and sum as they are now, to merge others into.
+    pub fn merged(&self) -> Histogram<u64, i64> {
+        Histogram {
+            buckets: self.buckets.iter().map(Count::get).collect(),
+            sum: self.sum.get(),
+        }
     }
 }
 
-/// An aggregate's counts summed across schedulers.
-pub struct Totals {
-    buckets: Vec<u64>,
-    sum: i64,
-}
-
-impl Totals {
+impl Histogram<u64, i64> {
     /// One per bucket, the overflow bucket last.
     pub fn counts(&self) -> &[u64] {
         &self.buckets
@@ -140,17 +138,17 @@ impl Totals {
         self.sum
     }
 
-    pub fn new(cell: &Cell) -> Self {
-        Totals {
-            buckets: cell.buckets.iter().map(Count::get).collect(),
-            sum: cell.sum.get(),
-        }
-    }
-
-    pub fn add(&mut self, cell: &Cell) {
-        for (total, count) in self.buckets.iter_mut().zip(cell.buckets.iter()) {
+    /// Adds another histogram of the same buckets.
+    pub fn add(&mut self, other: &Histogram) {
+        for (total, count) in self.buckets.iter_mut().zip(other.buckets.iter()) {
             *total = total.wrapping_add(count.get());
         }
-        self.sum = self.sum.wrapping_add(cell.sum.get());
+        self.sum = self.sum.wrapping_add(other.sum.get());
+    }
+}
+
+impl<C, S> HeapSize for Histogram<C, S> {
+    fn heap_size(&self) -> usize {
+        self.buckets.len() * size_of::<C>()
     }
 }

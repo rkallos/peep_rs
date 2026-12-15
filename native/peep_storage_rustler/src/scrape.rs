@@ -2,7 +2,7 @@
 //! as Erlang maps of each metric's aggregates.
 
 use crate::aggregate::Aggregate;
-use crate::distribution::Totals;
+use crate::distribution::Histogram;
 use crate::error::StorageError;
 use crate::measurement::Measurement;
 use crate::metrics::{Kind, Metrics};
@@ -40,10 +40,10 @@ pub fn get_all_metrics<'a>(
             let value = match (merged, kind) {
                 (Merged::Total(total), _) => total.encode(env),
                 (Merged::LastValue((_, value)), _) => value.encode(env),
-                (Merged::Distribution(totals), Kind::Distribution(buckets)) => bucket_maps
+                (Merged::Histogram(histogram), Kind::Distribution(buckets)) => bucket_maps
                     .get_or_insert_with(|| BucketMaps::new(env, metrics.upper_bounds(*buckets)))
-                    .encode(env, totals.counts(), totals.sum())?,
-                (Merged::Distribution(_), _) => {
+                    .encode(env, histogram.counts(), histogram.sum())?,
+                (Merged::Histogram(_), _) => {
                     return Err(StorageError::MapBuildFailed("distribution without buckets"))
                 }
             };
@@ -71,7 +71,7 @@ pub fn get_all_metrics<'a>(
 enum Merged {
     Total(i64),
     LastValue((Instant, Measurement)),
-    Distribution(Totals),
+    Histogram(Histogram<u64, i64>),
 }
 
 impl Merged {
@@ -80,7 +80,7 @@ impl Merged {
         match aggregate {
             Aggregate::Total(total) => Merged::Total(total.get()),
             Aggregate::LastValue(last) => Merged::LastValue(*last.lock()),
-            Aggregate::Distribution(cell) => Merged::Distribution(Totals::new(cell)),
+            Aggregate::Histogram(histogram) => Merged::Histogram(histogram.merged()),
         }
     }
 
@@ -97,7 +97,7 @@ impl Merged {
                     *newest = last;
                 }
             }
-            (Merged::Distribution(totals), Aggregate::Distribution(cell)) => totals.add(cell),
+            (Merged::Histogram(merged), Aggregate::Histogram(histogram)) => merged.add(histogram),
             _ => {}
         }
     }
