@@ -3,7 +3,7 @@
 //! Registered and read here rather than through Rustler, which finds a
 //! resource's type in a hash map every time it decodes one.
 
-use crate::Storage;
+use crate::storage::Storage;
 use rustler::sys::{
     c_void, enif_alloc_resource, enif_get_resource, enif_make_resource, enif_open_resource_type,
     enif_release_resource, ErlNifEnv, ErlNifResourceFlags, ErlNifResourceType,

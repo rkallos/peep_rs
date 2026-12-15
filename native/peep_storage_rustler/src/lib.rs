@@ -11,6 +11,7 @@
 //! - `metrics`: the registered metrics.
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
+//! - `storage`: a storage's registered metrics and shards.
 //! - `resource`: the term a storage is handed to Elixir as.
 //! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
 //!   `error`, `atoms`: the pieces those share.
@@ -38,6 +39,7 @@ mod rows;
 mod scrape;
 mod series;
 mod shard;
+mod storage;
 mod tags;
 mod tally;
 mod term_store;
@@ -52,22 +54,7 @@ use shard::Shards;
 use std::ffi::{c_int, c_uint};
 use std::mem::size_of;
 use std::panic::catch_unwind;
-use std::sync::OnceLock;
-
-pub struct Storage {
-    registered: OnceLock<Registered>,
-}
-
-struct Registered {
-    metrics: Metrics,
-    shards: Shards,
-}
-
-impl Storage {
-    fn registered(&self) -> Result<&Registered, StorageError> {
-        self.registered.get().ok_or(StorageError::NotRegistered)
-    }
-}
+use storage::{Registered, Storage};
 
 impl<'a> Decoder<'a> for &'a Storage {
     fn decode(term: Term<'a>) -> NifResult<Self> {
@@ -81,11 +68,7 @@ fn load(env: Env, _load_info: Term) -> bool {
 
 #[rustler::nif]
 fn new<'a>(env: Env<'a>, _opts: Term<'a>) -> Term<'a> {
-    let storage = Storage {
-        registered: OnceLock::new(),
-    };
-
-    resource::make(env, storage)
+    resource::make(env, Storage::default())
 }
 
 // Decodes every metric and allocates each scheduler's shard.
@@ -94,10 +77,7 @@ fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rus
     let metrics = Metrics::decode(ids_to_metrics)?;
     let shards = Shards::new(metrics.len());
 
-    storage
-        .registered
-        .set(Registered { metrics, shards })
-        .map_err(|_| StorageError::AlreadyRegistered)?;
+    storage.register(metrics, shards)?;
 
     Ok(rustler::types::atom::ok())
 }
