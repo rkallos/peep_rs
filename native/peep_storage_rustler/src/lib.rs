@@ -8,6 +8,7 @@
 //! - `rows`: a scheduler's series, by tags map.
 //! - `series`: a series' value.
 //! - `tags`: a tags map as a key.
+//! - `flat`: small tags maps flattened into words, to find them quickly.
 //! - `metrics`: the registered metrics.
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
@@ -30,6 +31,7 @@ mod atoms;
 mod distribution;
 mod error;
 mod ffi;
+mod flat;
 mod measurement;
 mod metrics;
 mod owned;

@@ -8,8 +8,9 @@
 //!
 //! The rows are part of their scheduler's shard, whose lock guards them.
 
+use crate::flat::Flat;
 use crate::series::{Sample, Series};
-use crate::tags::{CopiedTags, Flat, StoredTags};
+use crate::tags::{CopiedTags, StoredTags};
 use crate::term_store::TermStore;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use rustler::types::map::MapIterator;
@@ -259,8 +260,11 @@ impl Drop for Row {
     }
 }
 
-/// A tags map `Rows::find` did not find, with what finding it took.
-pub enum Absent {
+/// A tags map `Rows::find` did not find, for `Rows::insert`.
+pub struct Absent(Probe);
+
+/// What finding a tags map took.
+enum Probe {
     /// The map's `Flat` key, and the key's hash.
     Flat(Flat, u64),
     /// The map's hash.
@@ -312,7 +316,7 @@ impl Rows {
     /// The row of the tags map `tags`.
     #[inline]
     pub fn find(&self, tags: Term) -> Result<RowPtr, Absent> {
-        let mut flat = Flat::empty();
+        let mut flat = Flat::default();
 
         if flat.read(tags) {
             let words = flat.used();
@@ -324,7 +328,7 @@ impl Rows {
                 .find(hash, |row| row.get().flat().iter().eq(words))
             {
                 Some(row) => Ok(row.0),
-                None => Err(Absent::Flat(flat, hash)),
+                None => Err(Absent(Probe::Flat(flat, hash))),
             };
         }
 
@@ -336,19 +340,19 @@ impl Rows {
 
         match found {
             Some(row) => Ok(row.0),
-            None => Err(Absent::Deep(hash)),
+            None => Err(Absent(Probe::Deep(hash))),
         }
     }
 
     /// Adds the row of a tags map that `find` did not find.
     pub fn insert(&mut self, absent: Absent, tags: Term) -> RowPtr {
-        let (row, hash) = match &absent {
-            Absent::Flat(flat, hash) => {
+        let (row, hash) = match &absent.0 {
+            Probe::Flat(flat, hash) => {
                 // A scrape merges the schedulers' tags maps by their hashes.
                 let stored = StoredTags::new(&mut self.store, tags.hash_internal(0), tags);
                 (Row::new(stored, flat.used()), *hash)
             }
-            Absent::Deep(hash) => {
+            Probe::Deep(hash) => {
                 let stored = StoredTags::new(&mut self.store, *hash, tags);
                 (Row::new(stored, &[]), *hash)
             }
