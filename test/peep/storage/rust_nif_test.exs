@@ -244,6 +244,23 @@ defmodule Peep.Storage.RustNIFTest do
     )
   end
 
+  test "a tags map inserted after a prune starts with no series" do
+    counter = Metrics.counter("rustler.test.counter")
+    sum = Metrics.sum("rustler.test.sum")
+
+    check(
+      metrics: [counter, sum],
+      ops: [
+        insert: {counter, 1, %{route: "a"}},
+        insert: {sum, 3, %{route: "a"}},
+        insert: {counter, 1, %{route: "b"}},
+        prune: [%{route: "a"}],
+        insert: {sum, 5, %{route: "c"}}
+      ],
+      exp_metrics: %{counter => %{%{route: "b"} => 1}, sum => %{%{route: "c"} => 5}}
+    )
+  end
+
   test "a pruned tags map can be inserted again" do
     counter = Metrics.counter("rustler.test.counter")
 

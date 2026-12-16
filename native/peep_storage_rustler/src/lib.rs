@@ -5,10 +5,9 @@
 //!
 //! - `shard`: the data split by scheduler, and the locking that keeps
 //!   inserts, prunes and scrapes consistent.
-//! - `tags`: the tags maps inserted on a scheduler, stored once under an id
-//!   and shared by every metric.
-//! - `metrics`: the registered metrics, and a scheduler's series of them,
-//!   keyed by tag id.
+//! - `rows`: a scheduler's series, by tags map.
+//! - `tags`: a tags map as a key.
+//! - `metrics`: the registered metrics.
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
 //! - `resource`: the term a storage is handed to Elixir as.
@@ -33,6 +32,7 @@ mod metrics;
 mod owned;
 mod per_scheduler;
 mod resource;
+mod rows;
 mod scrape;
 mod shard;
 mod tags;
@@ -110,7 +110,7 @@ fn new<'a>(env: Env<'a>, _opts: Term<'a>) -> Term<'a> {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rustler::Error> {
     let metrics = Metrics::decode(ids_to_metrics)?;
-    let shards = Shards::new(&metrics);
+    let shards = Shards::new(metrics.len());
 
     storage
         .registered

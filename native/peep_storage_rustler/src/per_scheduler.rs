@@ -56,10 +56,6 @@ impl<T> PerScheduler<T> {
         self.values.iter().map(|value| &value.0)
     }
 
-    pub fn len(&self) -> usize {
-        self.values.len()
-    }
-
     /// The values' own size, padding included, but not anything they point to.
     pub fn memory(&self) -> usize {
         self.values.len() * size_of::<CachePadded<T>>()
