@@ -10,6 +10,7 @@
 //! - `tags`: a tags map as a key.
 //! - `flat`: small tags maps flattened into words, to find them quickly.
 //! - `metrics`: the registered metrics.
+//! - `insert`: storing an event's samples in their metrics' aggregates.
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging aggregates across schedulers into the maps Peep returns.
 //! - `storage`: a storage's registered metrics and shards.
@@ -36,6 +37,7 @@ mod error;
 mod ffi;
 mod flat;
 mod heap_size;
+mod insert;
 mod measurement;
 mod metrics;
 mod owned;
@@ -93,7 +95,13 @@ fn insert_metrics(storage: &Storage, tag_results: Term, batch: Term) -> Result<(
     let mut writer = shards.writer(TagResults::decode(tag_results)?);
 
     peep::for_each_sample(batch, |sample| {
-        metrics.record(&mut writer, sample.id, sample.value, sample.tag_idx)
+        insert::record(
+            metrics,
+            &mut writer,
+            sample.id,
+            sample.value,
+            sample.tag_idx,
+        )
     })
 }
 
