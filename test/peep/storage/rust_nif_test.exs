@@ -324,8 +324,10 @@ defmodule Peep.Storage.RustNIFTest do
         reporter_options: [peep_bucket_calculator: __MODULE__.StringBuckets]
       )
 
-    assert {:error, {{:peep_storage_error, :bad_argument, _}, _}} =
+    assert {:error, {error, _stacktrace}} =
              Peep.start_link(name: Peep.Test.fresh_id(), storage: @storage, metrics: [dist])
+
+    assert {:peep_storage_error, :bad_argument, _} = storage_error(error)
   end
 
   for value <- [1.0e19, -1.0e19, 1 <<< 64] do
@@ -372,6 +374,19 @@ defmodule Peep.Storage.RustNIFTest do
     expected = fn per_insert -> Map.new(1..10, &{%{route: &1}, procs * per_insert}) end
 
     assert Peep.get_all_metrics(name) == %{counter => expected.(1), sum => expected.(2)}
+  end
+
+  test "a scrape takes Peep's ids_to_metrics or its persistent record" do
+    counter = Metrics.counter("rustler.test.counter")
+    name = Peep.Test.start_peep!(storage: @storage, metrics: [counter])
+    insert(name, counter, 1, %{})
+
+    {mod, storage} = Peep.Persistent.storage(name)
+    persistent = Peep.Persistent.fetch(name)
+    exp_metrics = %{counter => %{%{} => 1}}
+
+    assert mod.get_all_metrics(storage, Peep.Persistent.ids_to_metrics(persistent)) == exp_metrics
+    assert mod.get_all_metrics(storage, persistent) == exp_metrics
   end
 
   # A stress test, nondeterministic by design: it runs inserts, prunes and
@@ -450,6 +465,11 @@ defmodule Peep.Storage.RustNIFTest do
       {:peep_storage_error, reason, _detail} = error.original
       reason
   end
+
+  # The storage error in the reason a Peep failed to start with, bare or as an
+  # ErlangError.
+  defp storage_error(%ErlangError{original: original}), do: original
+  defp storage_error(original), do: original
 
   # Calls the backend directly, unlike `Peep.Test.insert_metric/4`, so that a
   # test can hand it values Peep's own guards drop.
