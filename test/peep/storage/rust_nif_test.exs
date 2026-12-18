@@ -110,7 +110,7 @@ defmodule Peep.Storage.RustNIFTest do
     )
   end
 
-  test "maps built in different orders are one series" do
+  test "maps built in different orders are one aggregate" do
     counter = Metrics.counter("rustler.test.counter")
     wide = Map.new(1..40, fn n -> {n, n} end)
     reversed = Map.new(Enum.reverse(Map.to_list(wide)))
@@ -181,7 +181,7 @@ defmodule Peep.Storage.RustNIFTest do
     )
   end
 
-  test "a binary tag value is one series however it was built" do
+  test "a binary tag value is one aggregate however it was built" do
     counter = Metrics.counter("rustler.test.counter")
     <<_, sub::binary-size(4), _>> = <<"xtdidx">>
     shared = binary_part(String.duplicate("tdid", 100), 396, 4)
@@ -213,7 +213,7 @@ defmodule Peep.Storage.RustNIFTest do
     check(metrics: [counter], ops: [prune: [:not_a_map]], exp_errors: [:bad_tags_map])
   end
 
-  test "pruning keeps every metric's surviving series" do
+  test "pruning keeps every metric's surviving aggregates" do
     counter = Metrics.counter("rustler.test.counter")
     sum = Metrics.sum("rustler.test.sum")
 
@@ -241,6 +241,23 @@ defmodule Peep.Storage.RustNIFTest do
         insert: {sum, 3, %{route: "b"}},
         prune: [%{route: "a"}, %{route: "b"}]
       ]
+    )
+  end
+
+  test "a tags map inserted after a prune starts with no aggregates" do
+    counter = Metrics.counter("rustler.test.counter")
+    sum = Metrics.sum("rustler.test.sum")
+
+    check(
+      metrics: [counter, sum],
+      ops: [
+        insert: {counter, 1, %{route: "a"}},
+        insert: {sum, 3, %{route: "a"}},
+        insert: {counter, 1, %{route: "b"}},
+        prune: [%{route: "a"}],
+        insert: {sum, 5, %{route: "c"}}
+      ],
+      exp_metrics: %{counter => %{%{route: "b"} => 1}, sum => %{%{route: "c"} => 5}}
     )
   end
 
@@ -338,7 +355,7 @@ defmodule Peep.Storage.RustNIFTest do
     )
   end
 
-  test "series inserted on every scheduler merge into one per tags map" do
+  test "aggregates inserted on every scheduler merge into one per tags map" do
     counter = Metrics.counter("rustler.test.counter")
     sum = Metrics.sum("rustler.test.sum")
     name = Peep.Test.start_peep!(storage: @storage, metrics: [counter, sum])
@@ -361,7 +378,7 @@ defmodule Peep.Storage.RustNIFTest do
   # scrapes against each other for a fixed time, with random tags, and checks
   # that none of them fails and that pruning everything leaves nothing behind.
   # A prune that interleaves with an insert between interning a tags map and
-  # storing its samples leaves an orphaned or duplicate series, which this
+  # storing its samples leaves an orphaned or duplicate aggregate, which this
   # catches.
   test "stress: inserts, prunes and scrapes can run concurrently" do
     counter = Metrics.counter("rustler.test.counter")
@@ -400,7 +417,7 @@ defmodule Peep.Storage.RustNIFTest do
   end
 
   # Starts a Peep over `metrics`, runs `ops` in order, and checks the reasons of
-  # the errors they raised and the whole scrape. Storage holding no series must
+  # the errors they raised and the whole scrape. Storage holding no aggregates must
   # be the size it was at registration, so a rejected sample stored nothing,
   # not even its tags.
   #
@@ -450,7 +467,7 @@ defmodule Peep.Storage.RustNIFTest do
     )
   end
 
-  # A scraped distribution series: every bucket of `dist`, keyed by its
+  # A scraped distribution aggregate: every bucket of `dist`, keyed by its
   # upper bound, with `counts` replacing zeros.
   defp buckets(dist, counts, sum) do
     {mod, config} = Peep.Buckets.config(dist)

@@ -1,189 +1,182 @@
-//! The storage's data, split by scheduler. A scheduler's shard holds the tags
-//! maps inserted on it and every metric's series under them, behind one lock:
+//! The storage's data, split by scheduler. A scheduler's shard is the rows of
+//! the tags maps inserted on it, behind one lock:
 //!
-//! - An insert stores an event's samples through a `Batch`, which owns its
-//!   scheduler's shard. One insert at a time stores into a shard, which is
-//!   what lets it add to a tally without an atomic add. Owning a shard
-//!   doesn't exclude its readers, so a scrape never holds up an insert into
-//!   series that exist. A new tags map or series waits for the readers to
-//!   leave, and the batch still owns the shard, so no prune runs between
-//!   interning a tags map and storing its samples.
-//! - A prune owns a shard while it removes tags maps and every metric's
-//!   series under them, so no insert stores under an id that is gone.
-//! - A scrape and `storage_size` read a shard, so every id they meet is
-//!   still in the shard's tag table.
+//! - An insert stores an event's samples through an `EventWriter`, which
+//!   owns its scheduler's shard. One insert at a time stores into a shard,
+//!   which is what lets it add to a tally without an atomic add. Owning a
+//!   shard doesn't exclude its readers, so a scrape never holds up an insert
+//!   into aggregates that exist. A new tags map or aggregate waits for the
+//!   readers to leave.
+//! - A prune owns a shard while it removes rows, so no insert stores into a
+//!   row that is gone.
+//! - A scrape and `storage_size` read a shard, so the rows they read stay
+//!   where they are.
 
+use crate::aggregate::{Aggregate, AggregateType};
 use crate::error::StorageError;
-use crate::ffi::TupleElements;
-use crate::metrics::{Kind, Metrics, Series, Stored};
-use crate::owned::{Owned, Owner, Reader};
+use crate::heap_size::HeapSize;
+use crate::owned::{Owned, Owner};
+use crate::peep::TagResults;
 use crate::per_scheduler::PerScheduler;
-use crate::tags::{TagId, TagTable};
-use rustler::Term;
+use crate::rows::{RowPtr, Rows};
+use crate::tags::TagsTo;
+use parking_lot::Mutex;
+use rustler::{Env, Term};
 
 pub struct Shards {
-    shards: PerScheduler<Owned<Shard>>,
-}
-
-/// One scheduler's tags maps and series.
-pub struct Shard {
-    pub tags: TagTable,
-    pub series: Series,
+    shards: PerScheduler<Owned<Rows>>,
+    /// Held by a prune, so that the rows it dooms are its own to remove.
+    pruning: Mutex<()>,
 }
 
 impl Shards {
-    pub fn new(metrics: &Metrics) -> Self {
+    /// A shard per scheduler, for `metrics` metrics.
+    pub fn new(metrics: usize) -> Self {
         Shards {
-            shards: PerScheduler::new(|| {
-                Owned::new(Shard {
-                    tags: TagTable::new(),
-                    series: Series::new(metrics),
-                })
-            }),
+            shards: PerScheduler::new(|| Owned::new(Rows::new(metrics))),
+            pruning: Mutex::new(()),
         }
     }
 
     /// Starts storing one event's samples on the calling scheduler.
-    /// `tag_results` is the event's tuple of tags maps.
     #[inline]
-    pub fn batch<'s, 'a>(&'s self, tag_results: Term<'a>) -> Result<Batch<'s, 'a>, StorageError> {
-        let tags = TupleElements::new(tag_results)
-            .ok_or(StorageError::BadArgument("tag_results must be a tuple"))?;
-
-        Ok(Batch {
-            shard: self.shards.current().own(),
+    pub fn writer<'s, 'a>(&'s self, tags: TagResults<'a>) -> EventWriter<'s, 'a> {
+        EventWriter {
+            rows: self.shards.current().own(),
             tags,
-            tag_ids: [UNRESOLVED; 8],
-        })
+            resolved: [None; 8],
+        }
     }
 
-    /// Each scheduler's shard, locked for reading as the iterator reaches it.
-    pub fn readers(&self) -> impl Iterator<Item = Reader<'_, Shard>> {
-        self.shards.iter().map(|shard| shard.read())
+    /// Every scheduler's aggregates, gathered under their tags maps and each
+    /// with its metric's id: `first` makes the merged value from the first
+    /// aggregate of a metric under a tags map, and `add` adds each other one
+    /// to it. A shard is read under its lock, one shard at a time.
+    pub fn merge<'a, M>(
+        &self,
+        env: Env<'a>,
+        first: impl Fn(&Aggregate) -> M,
+        add: impl Fn(&mut M, &Aggregate),
+    ) -> TagsTo<'a, Vec<(usize, M)>> {
+        let mut merged = TagsTo::default();
+
+        for shard in self.shards.iter() {
+            shard.read().merge_into(env, &mut merged, &first, &add);
+        }
+        merged
     }
 
     /// Removes every tags map matching one of `patterns`, and every metric's
-    /// series under it.
+    /// aggregate under it.
     ///
     /// Matching only reads a shard, so one with no match never blocks
-    /// inserts. Ids are never reused, so the matches still name the same tags
-    /// maps once the shard is owned; one that a concurrent prune removed in
-    /// between is skipped.
+    /// inserts.
     pub fn prune(&self, patterns: &[Term]) {
+        let _pruning = self.pruning.lock();
+
         for shard in self.shards.iter() {
-            let doomed = shard.read().tags.matching(patterns);
-            if doomed.is_empty() {
-                continue;
+            if shard.read().doom(patterns) {
+                shard.own().with_mut(Rows::remove_doomed);
             }
-
-            shard.own().with_mut(|shard| {
-                shard.series.remove(&doomed);
-                shard.tags.remove(&doomed);
-            });
         }
     }
 
-    /// The most series a metric has on any one scheduler.
-    pub fn largest(&self, kind: &Kind) -> usize {
-        self.readers()
-            .map(|shard| shard.series.count(kind))
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The number of series, counting a series once per scheduler it is on,
-    /// and the memory the shards take.
-    pub fn size(&self) -> (usize, usize) {
-        let mut size = 0;
-        let mut memory = self.shards.memory();
-
-        for shard in self.readers() {
-            let (series, bytes) = shard.series.size();
-
-            size += series;
-            memory += bytes + shard.tags.memory();
-        }
-
-        (size, memory)
-    }
-
-    pub fn len(&self) -> usize {
-        self.shards.len()
+    /// The number of aggregates, counting an aggregate once per scheduler it
+    /// is on.
+    pub fn aggregate_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().aggregate_count())
+            .sum()
     }
 }
 
-/// A `Batch`'s cached id of a tags map it hasn't resolved. Ids count up from
-/// zero, so none gets this far.
-const UNRESOLVED: TagId = TagId::MAX;
+impl HeapSize for Shards {
+    fn heap_size(&self) -> usize {
+        self.shards.heap_size()
+    }
+}
 
 /// One event's samples being stored on one scheduler. Owns the scheduler's
 /// shard until dropped.
-pub struct Batch<'s, 'a> {
-    shard: Owner<'s, Shard>,
-    tags: TupleElements<'a>,
+pub struct EventWriter<'s, 'a> {
+    rows: Owner<'s, Rows>,
+    tags: TagResults<'a>,
     /// An event's metrics usually share a tags map, so each `tag_idx` is
-    /// resolved to a `TagId` once. A `tag_idx` past the end is resolved per
+    /// resolved to its row once. A `tag_idx` past the end is resolved per
     /// sample.
-    tag_ids: [TagId; 8],
+    resolved: [Option<RowPtr>; 8],
 }
 
-impl Batch<'_, '_> {
-    /// Stores a sample in the series of the event's tags map at `tag_idx`,
-    /// among the series of the metric at `slot`: `apply` adds it to the
-    /// series' value, or `make` builds the value of a new series from it.
+impl EventWriter<'_, '_> {
+    /// Stores a sample in the aggregate of `metric` under the event's tags
+    /// map at `tag_idx`: `apply` adds it to the aggregate, or `make` builds a
+    /// new aggregate from it.
     #[inline]
-    pub fn upsert<V: Stored, S>(
+    pub fn upsert<V: AggregateType, S>(
         &mut self,
-        slot: usize,
+        metric: usize,
         tag_idx: usize,
         sample: S,
         make: impl FnOnce(S) -> V,
         apply: impl FnOnce(&V, S),
     ) -> Result<(), StorageError> {
-        let tag_id = self.tag_id(tag_idx)?;
+        let row = self.row(tag_idx)?;
+        let Some(hint) = self.rows.hint(metric) else {
+            return Err(StorageError::UnknownMetricId(metric));
+        };
 
-        match V::find(&self.shard.series, slot, tag_id) {
-            Some(value) => apply(value, sample),
-            None => self.insert(slot, tag_id, make(sample)),
+        // SAFETY: this writer owns the shard, so only it changes the rows,
+        // and it doesn't before the borrow ends.
+        match unsafe { row.borrow() }.find(metric, hint) {
+            // A metric's aggregates are all of its type.
+            Some(aggregate) => {
+                if let Some(value) = V::of(aggregate) {
+                    apply(value, sample);
+                }
+            }
+            None => self.insert(metric, row, make(sample).into_aggregate()),
         }
         Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn insert<V: Stored>(&mut self, slot: usize, tag_id: TagId, value: V) {
-        self.shard
-            .with_mut(|shard| value.insert(&mut shard.series, slot, tag_id));
+    fn insert(&mut self, metric: usize, row: RowPtr, aggregate: Aggregate) {
+        let moved = self.rows.with_mut(|rows| rows.push(row, metric, aggregate));
+
+        for resolved in &mut self.resolved {
+            if *resolved == Some(row) {
+                *resolved = Some(moved);
+            }
+        }
     }
 
-    /// The id of the event's tags map at `tag_idx`, interning it if it is new.
+    /// The row of the event's tags map at `tag_idx`, added if it is new.
     #[inline]
-    fn tag_id(&mut self, tag_idx: usize) -> Result<TagId, StorageError> {
-        match self.tag_ids.get(tag_idx) {
-            Some(&tag_id) if tag_id != UNRESOLVED => Ok(tag_id),
+    fn row(&mut self, tag_idx: usize) -> Result<RowPtr, StorageError> {
+        match self.resolved.get(tag_idx) {
+            Some(Some(row)) => Ok(*row),
             _ => self.resolve(tag_idx),
         }
     }
 
-    /// Kept out of line, so a cached lookup doesn't pay for interning's
-    /// register saves.
+    /// Kept out of line, so a resolved row doesn't pay for finding one.
     #[inline(never)]
-    fn resolve(&mut self, tag_idx: usize) -> Result<TagId, StorageError> {
+    fn resolve(&mut self, tag_idx: usize) -> Result<RowPtr, StorageError> {
         let tags = self
             .tags
             .get(tag_idx)
             .ok_or(StorageError::BadTagIndex(tag_idx))?;
 
-        let tag_id = match self.shard.tags.find(tags) {
-            Ok(tag_id) => tag_id,
-            Err(absent) => self
-                .shard
-                .with_mut(|shard| shard.tags.insert(absent, tags))?,
+        let row = match self.rows.find(tags) {
+            Ok(row) => row,
+            Err(absent) => self.rows.with_mut(|rows| rows.insert(absent, tags)),
         };
 
-        if let Some(cached) = self.tag_ids.get_mut(tag_idx) {
-            *cached = tag_id;
+        if let Some(resolved) = self.resolved.get_mut(tag_idx) {
+            *resolved = Some(row);
         }
-        Ok(tag_id)
+        Ok(row)
     }
 }

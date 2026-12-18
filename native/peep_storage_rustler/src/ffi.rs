@@ -132,6 +132,12 @@ impl<'a> TupleElements<'a> {
         Some(unsafe { Term::new(self.env, element) })
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = Term<'a>> + '_ {
+        self.elements
+            .iter()
+            .map(|element| unsafe { Term::new(self.env, *element) })
+    }
+
     /// Every element, if there are `N` of them.
     pub fn all<const N: usize>(&self) -> Option<[Term<'a>; N]> {
         let elements: [ErlNifTerm; N] = self.elements.try_into().ok()?;

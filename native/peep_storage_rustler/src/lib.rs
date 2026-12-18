@@ -5,15 +5,20 @@
 //!
 //! - `shard`: the data split by scheduler, and the locking that keeps
 //!   inserts, prunes and scrapes consistent.
-//! - `tags`: the tags maps inserted on a scheduler, stored once under an id
-//!   and shared by every metric.
-//! - `metrics`: the registered metrics, and a scheduler's series of them,
-//!   keyed by tag id.
+//! - `rows`: a scheduler's aggregates, by tags map.
+//! - `aggregate`: one metric's value under one tags map.
+//! - `tags`: a tags map as a key.
+//! - `flat`: small tags maps flattened into words, to find them quickly.
+//! - `metrics`: the registered metrics.
+//! - `insert`: storing an event's samples in their metrics' aggregates.
 //! - `distribution`: distribution buckets, from registration to scrape.
-//! - `scrape`: merging series across schedulers into the maps Peep returns.
-//! - `resource`: the term a storage is handed to Elixir as.
+//! - `scrape`: merging aggregates across schedulers into the maps Peep returns.
+//! - `storage`: a storage's registered metrics and shards.
+//! - `peep`: what Peep passes the NIFs, and the terms it gets back.
+//! - `resource`: terms that own a Rust value, as the one a storage is handed
+//!   to Elixir as.
 //! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
-//!   `error`: the pieces those share.
+//!   `error`, `atoms`, `heap_size`: the pieces those share.
 
 // Never panic; handle our own errors, so we avoid poisoning write locks. Errors
 // should raise exceptions and detach :telemetry handlers.
@@ -25,67 +30,39 @@
     clippy::unimplemented
 )]
 
+mod aggregate;
+mod atoms;
 mod distribution;
 mod error;
 mod ffi;
+mod flat;
+mod heap_size;
+mod insert;
 mod measurement;
 mod metrics;
 mod owned;
+mod peep;
 mod per_scheduler;
 mod resource;
+mod rows;
 mod scrape;
 mod shard;
+mod storage;
 mod tags;
 mod tally;
 mod term_store;
 
 use error::StorageError;
-use ffi::{list_cell, TupleElements};
+use heap_size::HeapSize;
 use metrics::Metrics;
+use peep::{MetricTerms, StorageSize, TagResults};
 use rustler::sys::{enif_make_badarg, enif_raise_exception, ErlNifEnv, ErlNifTerm};
-use rustler::types::tuple::get_tuple;
-use rustler::{Atom, Decoder, Encoder, Env, NifMap, NifResult, Term};
+use rustler::{Atom, Decoder, Encoder, Env, NifResult, Term};
 use shard::Shards;
 use std::ffi::{c_int, c_uint};
 use std::mem::size_of;
 use std::panic::catch_unwind;
-use std::sync::OnceLock;
-
-mod atoms {
-    rustler::atoms! {
-        metric_counter = "Elixir.Telemetry.Metrics.Counter",
-        metric_sum = "Elixir.Telemetry.Metrics.Sum",
-        metric_last_value = "Elixir.Telemetry.Metrics.LastValue",
-        metric_distribution = "Elixir.Telemetry.Metrics.Distribution",
-        peep_buckets,
-        infinity,
-        sum,
-        peep_storage_error,
-        bad_tags_map,
-        bad_argument,
-        already_registered,
-        not_registered,
-        unknown_metric_id,
-        bad_tag_index,
-        bad_measurement,
-        map_build_failed,
-    }
-}
-
-pub struct Storage {
-    registered: OnceLock<Registered>,
-}
-
-struct Registered {
-    metrics: Metrics,
-    shards: Shards,
-}
-
-impl Storage {
-    fn registered(&self) -> Result<&Registered, StorageError> {
-        self.registered.get().ok_or(StorageError::NotRegistered)
-    }
-}
+use storage::{Registered, Storage};
 
 impl<'a> Decoder<'a> for &'a Storage {
     fn decode(term: Term<'a>) -> NifResult<Self> {
@@ -94,61 +71,38 @@ impl<'a> Decoder<'a> for &'a Storage {
 }
 
 fn load(env: Env, _load_info: Term) -> bool {
-    resource::open(env)
+    resource::open::<Storage>(env)
 }
 
 #[rustler::nif]
 fn new<'a>(env: Env<'a>, _opts: Term<'a>) -> Term<'a> {
-    let storage = Storage {
-        registered: OnceLock::new(),
-    };
-
-    resource::make(env, storage)
+    resource::make(env, Storage::default())
 }
 
 // Decodes every metric and allocates each scheduler's shard.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rustler::Error> {
-    let metrics = Metrics::decode(ids_to_metrics)?;
-    let shards = Shards::new(&metrics);
+    let metrics = Metrics::new(peep::metric_defs(ids_to_metrics)?)?;
+    let shards = Shards::new(metrics.len());
 
-    storage
-        .registered
-        .set(Registered { metrics, shards })
-        .map_err(|_| StorageError::AlreadyRegistered)?;
+    storage.register(metrics, shards)?;
 
     Ok(rustler::types::atom::ok())
 }
 
-fn insert_metrics(
-    storage: &Storage,
-    tag_results: Term,
-    mut batch: Term,
-) -> Result<(), StorageError> {
-    const BAD_ITEM: StorageError =
-        StorageError::BadArgument("batch items must be {id, metric, value, tag_idx} tuples");
-
+fn insert_metrics(storage: &Storage, tag_results: Term, batch: Term) -> Result<(), StorageError> {
     let Registered { metrics, shards } = storage.registered()?;
-    let mut samples = shards.batch(tag_results)?;
+    let mut writer = shards.writer(TagResults::decode(tag_results)?);
 
-    while let Some((item, rest)) = list_cell(batch) {
-        // `metric` is unused here; it stays in the item shape because the ETS
-        // backends dispatch on it.
-        let [id, _metric, value, tag_idx] = TupleElements::new(item)
-            .and_then(|item| item.all())
-            .ok_or(BAD_ITEM)?;
-        let id = id.decode().map_err(|_| BAD_ITEM)?;
-        let tag_idx = tag_idx.decode().map_err(|_| BAD_ITEM)?;
-
-        metrics.record(&mut samples, id, value, tag_idx)?;
-        batch = rest;
-    }
-
-    if batch.is_empty_list() {
-        Ok(())
-    } else {
-        Err(StorageError::BadArgument("batch must be a list"))
-    }
+    peep::for_each_sample(batch, |sample| {
+        insert::record(
+            metrics,
+            &mut writer,
+            sample.id,
+            sample.value,
+            sample.tag_idx,
+        )
+    })
 }
 
 /// `insert_metrics/3`, which an event runs once, so what a call costs before
@@ -190,23 +144,15 @@ rustler::codegen_runtime::inventory::submit! {
     }
 }
 
-#[derive(NifMap)]
-struct StorageSize {
-    size: usize,
-    memory: usize,
-}
-
 #[rustler::nif(schedule = "DirtyCpu")]
 fn storage_size(storage: &Storage) -> StorageSize {
-    let Ok(Registered { metrics, shards }) = storage.registered() else {
+    let Ok(registered) = storage.registered() else {
         return StorageSize { size: 0, memory: 0 };
     };
 
-    let (size, memory) = shards.size();
-
     StorageSize {
-        size,
-        memory: size_of::<Registered>() + metrics.memory() + memory,
+        size: registered.shards.aggregate_count(),
+        memory: size_of::<Registered>() + registered.heap_size(),
     }
 }
 
@@ -221,8 +167,7 @@ fn nif_get_all_metrics<'a>(
         return Ok(Term::map_new(env));
     };
 
-    let metric_terms = get_tuple(ids_to_metrics)
-        .map_err(|_| StorageError::BadArgument("ids_to_metrics must be a tuple"))?;
+    let metric_terms = MetricTerms::decode(ids_to_metrics)?;
 
     Ok(scrape::get_all_metrics(
         env,
@@ -238,15 +183,7 @@ fn prune_tags(storage: &Storage, patterns: Term) -> Result<Atom, rustler::Error>
         return Ok(rustler::types::atom::ok());
     };
 
-    let patterns: Vec<Term> = patterns
-        .decode()
-        .map_err(|_| StorageError::BadArgument("patterns must be a list"))?;
-
-    if patterns.iter().any(|pattern| !pattern.is_map()) {
-        return Err(StorageError::BadTagsMap.into());
-    }
-
-    shards.prune(&patterns);
+    shards.prune(&peep::patterns(patterns)?);
 
     Ok(rustler::types::atom::ok())
 }

@@ -1,86 +1,111 @@
-//! Distribution buckets: the boundaries and upper bounds Peep registers, the
-//! counts recorded into them, and the bucket maps a scrape returns.
+//! Distribution buckets: the boundaries and upper bounds Peep registers, and
+//! the counts recorded into them.
 
-use crate::atoms;
-use crate::error::StorageError;
+use crate::heap_size::HeapSize;
 use crate::tally::{Count, Total};
-use rustler::{Encoder as _, Env, Term};
 use std::mem::size_of;
-use std::sync::Arc;
+use std::ops::Range;
 
-/// A distribution's finite buckets, each the exclusive boundary its values
-/// fall below and the upper bound a scrape keys it by. Peep sorts them by
-/// boundary, with no repeated boundary or upper bound.
-pub struct Layout {
+/// Every registered distribution's finite buckets, back to back: each bucket's
+/// exclusive boundary its values fall below, and the upper bound a scrape keys
+/// it by. Peep sorts a distribution's buckets by boundary, with no repeated
+/// boundary or upper bound.
+pub struct Bounds {
     boundaries: Box<[f64]>,
     upper_bounds: Box<[f64]>,
 }
 
-impl Layout {
-    /// The bucket a value belongs to; `boundaries.len()` is the overflow
-    /// bucket.
-    fn bucket(&self, value: f64) -> usize {
-        self.boundaries
-            .partition_point(|&boundary| boundary <= value)
-    }
+/// One distribution's buckets among the `Bounds`.
+#[derive(Clone, Copy)]
+pub struct Buckets {
+    start: u32,
+    len: u32,
+}
 
-    fn memory(&self) -> usize {
-        size_of::<Layout>() + (self.boundaries.len() + self.upper_bounds.len()) * size_of::<f64>()
+impl Buckets {
+    fn range(self) -> Range<usize> {
+        self.start as usize..self.start as usize + self.len as usize
     }
 }
 
-/// The layouts registered so far. Distributions usually share a layout, so
-/// each distinct one is built once and shared.
+impl Bounds {
+    /// The bucket a value belongs to among `buckets`; the last, at their
+    /// number of boundaries, is the overflow bucket.
+    #[inline]
+    fn bucket(&self, buckets: Buckets, value: f64) -> usize {
+        // SAFETY: only `BoundsBuilder::add` makes a `Buckets`, each within the
+        // boundaries it builds, and `Metrics` keeps both together.
+        let boundaries = unsafe { self.boundaries.get_unchecked(buckets.range()) };
+        boundaries.partition_point(|&boundary| boundary <= value)
+    }
+
+    pub fn upper_bounds(&self, buckets: Buckets) -> &[f64] {
+        &self.upper_bounds[buckets.range()]
+    }
+}
+
+impl HeapSize for Bounds {
+    fn heap_size(&self) -> usize {
+        (self.boundaries.len() + self.upper_bounds.len()) * size_of::<f64>()
+    }
+}
+
+/// The `Bounds` of the distributions being registered. Distributions usually
+/// share their buckets, so each distinct set is stored once.
 #[derive(Default)]
-pub struct Layouts {
-    layouts: Vec<Arc<Layout>>,
+pub struct BoundsBuilder {
+    boundaries: Vec<f64>,
+    upper_bounds: Vec<f64>,
+    distinct: Vec<Buckets>,
 }
 
-impl Layouts {
-    /// The layout for `buckets`, a list of `{boundary, upper_bound}` tuples of
-    /// floats.
-    pub fn intern(&mut self, buckets: Term) -> Result<Arc<Layout>, StorageError> {
-        let buckets: Vec<(f64, f64)> = buckets.decode().map_err(|_| {
-            StorageError::BadArgument(
-                ":peep_buckets must be a list of {boundary, upper_bound} tuples of floats",
-            )
-        })?;
+impl BoundsBuilder {
+    /// Adds a distribution's `buckets`, each a boundary and an upper bound.
+    /// `None` if that makes more of them than a `Buckets` can place.
+    pub fn add(&mut self, buckets: Vec<(f64, f64)>) -> Option<Buckets> {
         let (boundaries, upper_bounds): (Vec<f64>, Vec<f64>) = buckets.into_iter().unzip();
 
-        let matches = |layout: &&Arc<Layout>| {
-            *layout.boundaries == *boundaries && *layout.upper_bounds == *upper_bounds
+        let matches = |seen: &&Buckets| {
+            self.boundaries[seen.range()] == *boundaries
+                && self.upper_bounds[seen.range()] == *upper_bounds
         };
 
-        if let Some(layout) = self.layouts.iter().find(matches) {
-            return Ok(Arc::clone(layout));
+        if let Some(seen) = self.distinct.iter().find(matches) {
+            return Some(*seen);
         }
 
-        let layout = Arc::new(Layout {
-            boundaries: boundaries.into(),
-            upper_bounds: upper_bounds.into(),
-        });
-        self.layouts.push(Arc::clone(&layout));
-        Ok(layout)
+        let buckets = Buckets {
+            start: u32::try_from(self.boundaries.len()).ok()?,
+            len: u32::try_from(boundaries.len()).ok()?,
+        };
+
+        self.boundaries.extend(boundaries);
+        self.upper_bounds.extend(upper_bounds);
+        self.distinct.push(buckets);
+        Some(buckets)
     }
 
-    pub fn memory(&self) -> usize {
-        self.layouts.iter().map(|layout| layout.memory()).sum()
+    pub fn build(self) -> Bounds {
+        Bounds {
+            boundaries: self.boundaries.into(),
+            upper_bounds: self.upper_bounds.into(),
+        }
     }
 }
 
-/// One series' counts: one per bucket, the overflow bucket last, and the sum
-/// of the values recorded.
-pub struct Cell {
-    buckets: Box<[Count]>,
-    sum: Total,
+/// One aggregate's counts: one per bucket, the overflow bucket last, and the
+/// sum of the values recorded. A scheduler's are tallies, which inserts add
+/// to while scrapes read them; a scrape merges them into a `Histogram<u64,
+/// i64>`.
+pub struct Histogram<C = Count, S = Total> {
+    buckets: Box<[C]>,
+    sum: S,
 }
 
-impl Cell {
-    pub fn new(layout: &Layout) -> Self {
-        Cell {
-            buckets: (0..=layout.boundaries.len())
-                .map(|_| Count::new(0))
-                .collect(),
+impl Histogram {
+    pub fn new(buckets: Buckets) -> Self {
+        Histogram {
+            buckets: (0..=buckets.len).map(|_| Count::new(0)).collect(),
             sum: Total::new(0),
         }
     }
@@ -88,69 +113,41 @@ impl Cell {
     /// Records a value, given as the float it is bucketed by and the integer
     /// it adds to the sum.
     #[inline]
-    pub fn record(&self, layout: &Layout, (value, rounded): (f64, i64)) {
-        self.buckets[layout.bucket(value)].add(1);
+    pub fn record(&self, bounds: &Bounds, buckets: Buckets, (value, rounded): (f64, i64)) {
+        self.buckets[bounds.bucket(buckets, value)].add(1);
         self.sum.add(rounded);
     }
 
-    pub fn heap_size(&self) -> usize {
-        self.buckets.len() * size_of::<Count>()
-    }
-}
-
-/// A series' counts summed across schedulers.
-pub struct Totals {
-    buckets: Vec<u64>,
-    sum: i64,
-}
-
-impl Totals {
-    pub fn new(cell: &Cell) -> Self {
-        Totals {
-            buckets: cell.buckets.iter().map(Count::get).collect(),
-            sum: cell.sum.get(),
+    /// The counts and sum as they are now, to merge others into.
+    pub fn merged(&self) -> Histogram<u64, i64> {
+        Histogram {
+            buckets: self.buckets.iter().map(Count::get).collect(),
+            sum: self.sum.get(),
         }
     }
+}
 
-    pub fn add(&mut self, cell: &Cell) {
-        for (total, count) in self.buckets.iter_mut().zip(cell.buckets.iter()) {
+impl Histogram<u64, i64> {
+    /// One per bucket, the overflow bucket last.
+    pub fn counts(&self) -> &[u64] {
+        &self.buckets
+    }
+
+    pub fn sum(&self) -> i64 {
+        self.sum
+    }
+
+    /// Adds another histogram of the same buckets.
+    pub fn add(&mut self, other: &Histogram) {
+        for (total, count) in self.buckets.iter_mut().zip(other.buckets.iter()) {
             *total = total.wrapping_add(count.get());
         }
-        self.sum = self.sum.wrapping_add(cell.sum.get());
+        self.sum = self.sum.wrapping_add(other.sum.get());
     }
 }
 
-/// Encodes a distribution's series as bucket maps, sharing one set of keys
-/// across all of them: each bucket's upper bound in bucket order, `:infinity` for
-/// the overflow bucket, then `:sum`.
-pub struct Encoder<'a> {
-    keys: Vec<Term<'a>>,
-    values: Vec<Term<'a>>,
-}
-
-impl<'a> Encoder<'a> {
-    pub fn new(env: Env<'a>, layout: &Layout) -> Self {
-        let mut keys: Vec<Term> = layout
-            .upper_bounds
-            .iter()
-            .map(|upper_bound| upper_bound.encode(env))
-            .collect();
-        keys.push(atoms::infinity().encode(env));
-        keys.push(atoms::sum().encode(env));
-
-        Encoder {
-            values: Vec::with_capacity(keys.len()),
-            keys,
-        }
-    }
-
-    pub fn encode(&mut self, env: Env<'a>, totals: &Totals) -> Result<Term<'a>, StorageError> {
-        self.values.clear();
-        self.values
-            .extend(totals.buckets.iter().map(|count| count.encode(env)));
-        self.values.push(totals.sum.encode(env));
-
-        Term::map_from_term_arrays(env, &self.keys, &self.values)
-            .map_err(|_| StorageError::MapBuildFailed("distribution bucket map"))
+impl<C, S> HeapSize for Histogram<C, S> {
+    fn heap_size(&self) -> usize {
+        self.buckets.len() * size_of::<C>()
     }
 }
