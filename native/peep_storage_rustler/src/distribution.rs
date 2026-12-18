@@ -1,7 +1,6 @@
 //! Distribution buckets: the boundaries and upper bounds Peep registers, and
 //! the counts recorded into them.
 
-use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::tally::{Count, Total};
 use std::mem::size_of;
@@ -62,7 +61,8 @@ pub struct BoundsBuilder {
 
 impl BoundsBuilder {
     /// Adds a distribution's `buckets`, each a boundary and an upper bound.
-    pub fn add(&mut self, buckets: Vec<(f64, f64)>) -> Result<Buckets, StorageError> {
+    /// `None` if that makes more of them than a `Buckets` can place.
+    pub fn add(&mut self, buckets: Vec<(f64, f64)>) -> Option<Buckets> {
         let (boundaries, upper_bounds): (Vec<f64>, Vec<f64>) = buckets.into_iter().unzip();
 
         let matches = |seen: &&Buckets| {
@@ -71,19 +71,18 @@ impl BoundsBuilder {
         };
 
         if let Some(seen) = self.distinct.iter().find(matches) {
-            return Ok(*seen);
+            return Some(*seen);
         }
 
-        let too_many = || StorageError::BadArgument("too many distribution buckets");
         let buckets = Buckets {
-            start: u32::try_from(self.boundaries.len()).map_err(|_| too_many())?,
-            len: u32::try_from(boundaries.len()).map_err(|_| too_many())?,
+            start: u32::try_from(self.boundaries.len()).ok()?,
+            len: u32::try_from(boundaries.len()).ok()?,
         };
 
         self.boundaries.extend(boundaries);
         self.upper_bounds.extend(upper_bounds);
         self.distinct.push(buckets);
-        Ok(buckets)
+        Some(buckets)
     }
 
     pub fn build(self) -> Bounds {

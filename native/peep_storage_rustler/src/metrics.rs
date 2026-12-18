@@ -74,7 +74,11 @@ impl Kind {
             MetricDef::Counter => Kind::Counter,
             MetricDef::Sum => Kind::Sum,
             MetricDef::LastValue => Kind::LastValue,
-            MetricDef::Distribution(buckets) => Kind::Distribution(bounds.add(buckets)?),
+            MetricDef::Distribution(buckets) => Kind::Distribution(
+                bounds
+                    .add(buckets)
+                    .ok_or(StorageError::BadArgument("too many distribution buckets"))?,
+            ),
         })
     }
 }
