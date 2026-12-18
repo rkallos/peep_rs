@@ -4,7 +4,7 @@
 use crate::atoms;
 use crate::error::StorageError;
 use crate::ffi::{list_cell, TupleElements};
-use rustler::{Atom, Encoder as _, Env, NifMap, Term};
+use rustler::{Atom, Encoder, Env, NifMap, Term};
 
 /// A metric Peep registers.
 pub enum MetricDef {
@@ -206,4 +206,29 @@ pub fn patterns(patterns: Term) -> Result<Vec<Term>, StorageError> {
 pub struct StorageSize {
     pub size: usize,
     pub memory: usize,
+}
+
+/// An error is raised as `{:peep_storage_error, reason, detail}`. Callers
+/// match `reason`; `detail` is a diagnostic.
+impl Encoder for StorageError {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let reason = match self {
+            StorageError::BadTagsMap => atoms::bad_tags_map(),
+            StorageError::BadArgument(_) => atoms::bad_argument(),
+            StorageError::BadMeasurement(_) => atoms::bad_measurement(),
+            StorageError::MapBuildFailed(_) => atoms::map_build_failed(),
+            StorageError::UnknownMetricId(_) => atoms::unknown_metric_id(),
+            StorageError::BadTagIndex(_) => atoms::bad_tag_index(),
+            StorageError::AlreadyRegistered => atoms::already_registered(),
+            StorageError::NotRegistered => atoms::not_registered(),
+        };
+
+        (atoms::peep_storage_error(), reason, self.detail()).encode(env)
+    }
+}
+
+impl From<StorageError> for rustler::Error {
+    fn from(error: StorageError) -> Self {
+        rustler::Error::RaiseTerm(Box::new(error))
+    }
 }
