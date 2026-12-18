@@ -3,8 +3,8 @@
 use crate::aggregate::LastValue;
 use crate::distribution::Histogram;
 use crate::error::StorageError;
-use crate::measurement::Measurement;
 use crate::metrics::{Kind, Metrics};
+use crate::peep;
 use crate::shard::EventWriter;
 use crate::tally::Total;
 use rustler::Term;
@@ -33,14 +33,17 @@ pub fn record(
         Some(Kind::LastValue) => {
             // A shard's samples are timestamped one insert at a time, so
             // the sample is never older than the one it replaces.
-            let sample = (Instant::now(), Measurement::decode(value)?);
+            let sample = (Instant::now(), peep::measurement(value)?);
             let apply = |last: &LastValue, sample| *last.lock() = sample;
 
             writer.upsert(id, tag_idx, sample, LastValue::new, apply)
         }
         Some(Kind::Distribution(buckets)) => {
-            let measurement = Measurement::decode(value)?;
-            let sample = (measurement.as_f64(), measurement.rounded()?);
+            let measurement = peep::measurement(value)?;
+            let rounded = measurement.rounded().ok_or(StorageError::BadMeasurement(
+                "distribution value does not fit in 64 bits",
+            ))?;
+            let sample = (measurement.as_f64(), rounded);
             let make = |sample| {
                 let histogram = Histogram::new(*buckets);
                 histogram.record(metrics.bounds(), *buckets, sample);

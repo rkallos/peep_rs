@@ -3,8 +3,9 @@
 
 use crate::atoms;
 use crate::error::StorageError;
-use crate::ffi::{list_cell, TupleElements};
-use rustler::{Atom, Encoder, Env, NifMap, Term};
+use crate::ffi::{list_cell, term_as_f64, TupleElements};
+use crate::measurement::Measurement;
+use rustler::{Atom, Encoder, Env, NifMap, Term, TermType};
 
 /// A metric Peep registers.
 pub enum MetricDef {
@@ -108,6 +109,34 @@ pub fn for_each_sample<'a>(
         Ok(())
     } else {
         Err(StorageError::BadArgument("batch must be a list"))
+    }
+}
+
+/// A sample's value as a measurement.
+///
+/// Tries each shape in turn rather than asking for the term's type first,
+/// which only a rejected term needs.
+#[inline]
+pub fn measurement(value: Term) -> Result<Measurement, StorageError> {
+    if let Ok(int) = value.decode() {
+        return Ok(Measurement::Int(int));
+    }
+    if let Some(float) = term_as_f64(value) {
+        return Ok(Measurement::Float(float));
+    }
+
+    Err(StorageError::BadMeasurement(match value.get_type() {
+        TermType::Integer => "integer does not fit in 64 bits",
+        _ => "measurement must be a number",
+    }))
+}
+
+impl Encoder for Measurement {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Measurement::Int(i) => i.encode(env),
+            Measurement::Float(f) => f.encode(env),
+        }
     }
 }
 
