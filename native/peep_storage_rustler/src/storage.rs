@@ -3,7 +3,9 @@
 use crate::error::StorageError;
 use crate::heap_size::HeapSize;
 use crate::metrics::Metrics;
+use crate::resource::{Resource, ResourceType};
 use crate::shard::Shards;
+use std::ffi::CStr;
 use std::sync::OnceLock;
 
 #[derive(Default)]
@@ -14,6 +16,16 @@ pub struct Storage {
 pub struct Registered {
     pub metrics: Metrics,
     pub shards: Shards,
+}
+
+// SAFETY: `TYPE` is declared here, in the impl of one type.
+unsafe impl Resource for Storage {
+    const NAME: &'static CStr = c"storage";
+
+    fn resource_type() -> &'static ResourceType {
+        static TYPE: ResourceType = ResourceType::new();
+        &TYPE
+    }
 }
 
 impl HeapSize for Registered {

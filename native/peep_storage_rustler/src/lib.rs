@@ -14,7 +14,8 @@
 //! - `scrape`: merging aggregates across schedulers into the maps Peep returns.
 //! - `storage`: a storage's registered metrics and shards.
 //! - `peep`: what Peep passes the NIFs, and the terms it gets back.
-//! - `resource`: the term a storage is handed to Elixir as.
+//! - `resource`: terms that own a Rust value, as the one a storage is handed
+//!   to Elixir as.
 //! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
 //!   `error`, `atoms`, `heap_size`: the pieces those share.
 
@@ -68,7 +69,7 @@ impl<'a> Decoder<'a> for &'a Storage {
 }
 
 fn load(env: Env, _load_info: Term) -> bool {
-    resource::open(env)
+    resource::open::<Storage>(env)
 }
 
 #[rustler::nif]
