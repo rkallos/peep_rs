@@ -19,7 +19,7 @@ Peep.start_link(
 Add `peep_rs` to your dependencies:
 
 ```elixir
-{:peep_rs, "~> 0.1"}
+{:peep_rs, "~> 0.2"}
 ```
 
 It requires OTP 29. Compiling it downloads a NIF built for your platform from
